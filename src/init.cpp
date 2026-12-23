@@ -284,6 +284,8 @@ std::string HelpMessage()
         "  -bind=<addr>           " + _("Bind to given address. Use [host]:port notation for IPv6") + "\n" +
         "  -dnsseed               " + _("Find peers using DNS lookup (default: 1)") + "\n" +
         "  -staking               " + _("Stake your coins to support network and gain reward (default: 0)") + "\n" +
+        "  -txindex               " + _("Maintain a full transaction index, used by getrawtransaction (default: 1, or 0 with -prune)") + "\n" +
+        "  -prune=<n>             " + _("Reduce storage by deleting old blk000*.dat files, keeping <n> MB tail (0=off, min=48)") + "\n" +
         "  -synctime              " + _("Sync time with other nodes. Disable if time on your system is precise e.g. syncing with NTP (default: 1)") + "\n" +
         "  -cppolicy              " + _("Sync checkpoints policy (default: strict)") + "\n" +
         "  -banscore=<n>          " + _("Threshold for disconnecting misbehaving peers (default: 100)") + "\n" +
@@ -415,6 +417,29 @@ bool AppInit2()
     nNodeLifespan = GetArg("-addrlifespan", 7);
     fUseFastIndex = GetBoolArg("-fastindex", true);
     nMinerSleep = GetArg("-minersleep", 500);
+
+    // light-wallet phase 2: pruning & optional transaction index
+    int64_t nPruneArg = GetArg("-prune", 0);
+    if (nPruneArg < 0)
+        return InitError(_("Prune cannot be configured with a negative value."));
+    if (nPruneArg > 0)
+    {
+        if (mapArgs.count("-txindex") && GetBoolArg("-txindex", false))
+            return InitError(_("Cannot enable -prune together with -txindex=1."));
+        nPruneTargetMB = (uint64_t)nPruneArg;
+        if (nPruneTargetMB < 48)
+        {
+            printf("WARNING: -prune=%u MB is below safe floor; clamping to 48 MB (3 x 16 MB block files).\n", (unsigned int)nPruneTargetMB);
+            nPruneTargetMB = 48;
+        }
+        fTxIndex = false;
+        printf("Pruning enabled: keeping ~%"PRIu64" MB of recent block files (txindex=0, smsg stays active)\n", nPruneTargetMB);
+    }
+    else
+    {
+        nPruneTargetMB = 0;
+        fTxIndex = GetBoolArg("-txindex", true);
+    }
 
     CheckpointsMode = Checkpoints::STRICT;
     std::string strCpMode = GetArg("-cppolicy", "strict");

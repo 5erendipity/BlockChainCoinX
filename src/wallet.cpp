@@ -894,7 +894,30 @@ void CWallet::ReacceptWalletTransactions()
 
             CTxIndex txindex;
             bool fUpdated = false;
-            if (txdb.ReadTxIndex(wtx.GetHash(), txindex))
+            if (!fTxIndex)
+            {
+                // Pruned/UTXO-only mode: detect externally spent outputs via live UTXO set
+                for (unsigned int i = 0; i < wtx.vout.size(); i++)
+                {
+                    if (wtx.IsSpent(i) || !IsMine(wtx.vout[i]) || wtx.vout[i].IsEmpty())
+                        continue;
+                    if (wtx.GetDepthInMainChain() > 0 && !txdb.ExistsUTXO(COutPoint(wtx.GetHash(), i)))
+                    {
+                        wtx.MarkSpent(i);
+                        fUpdated = true;
+                    }
+                }
+                if (fUpdated)
+                {
+                    wtx.MarkDirty();
+                    wtx.WriteToDisk();
+                }
+                else if (wtx.GetDepthInMainChain() == 0 && !(wtx.IsCoinBase() || wtx.IsCoinStake()))
+                {
+                    wtx.AcceptWalletTransaction(txdb);
+                }
+            }
+            else if (txdb.ReadTxIndex(wtx.GetHash(), txindex))
             {
                 // Update fSpent if a tx got spent somewhere else by a copy of wallet.dat
                 if (txindex.vSpent.size() != wtx.vout.size())
@@ -943,14 +966,14 @@ void CWalletTx::RelayWalletTransaction(CTxDB& txdb)
         if (!(tx.IsCoinBase() || tx.IsCoinStake()))
         {
             uint256 hash = tx.GetHash();
-            if (!txdb.ContainsTx(hash))
+            if (fTxIndex ? !txdb.ContainsTx(hash) : (tx.GetDepthInMainChain() == 0))
                 RelayTransaction((CTransaction)tx, hash);
         }
     }
     if (!(IsCoinBase() || IsCoinStake()))
     {
         uint256 hash = GetHash();
-        if (!txdb.ContainsTx(hash))
+        if (fTxIndex ? !txdb.ContainsTx(hash) : (GetDepthInMainChain() == 0))
         {
             printf("Relaying wtx %s\n", hash.ToString().substr(0,10).c_str());
             RelayTransaction((CTransaction)*this, hash);
@@ -2299,7 +2322,9 @@ void CWallet::FixSpentCoins(int& nMismatchFound, int64_t& nBalanceInQuestion, bo
     CTxDB txdb("r");
     BOOST_FOREACH(CWalletTx* pcoin, vCoins)
     {
-        // Find the corresponding transaction index
+        // Find the corresponding transaction index (skip when -txindex=0)
+        if (!fTxIndex)
+            continue;
         CTxIndex txindex;
         if (!txdb.ReadTxIndex(pcoin->GetHash(), txindex))
             continue;

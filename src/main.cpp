@@ -59,6 +59,9 @@ int64_t nTimeBestReceived = 0;
 
 CMedianFilter<int> cPeerBlockCounts(5, 0); // Amount of blocks that other nodes claim to have
 
+bool fTxIndex = true;
+uint64_t nPruneTargetMB = 0;
+
 map<uint256, CBlock*> mapOrphanBlocks;
 multimap<uint256, CBlock*> mapOrphanBlocksByPrev;
 set<pair<COutPoint, unsigned int> > setStakeSeenOrphan;
@@ -658,70 +661,187 @@ bool AcceptToMemoryPool(CTxMemPool& pool, CTransaction &tx,
     {
         CTxDB txdb("r");
 
-        // do we already have it?
-        if (txdb.ContainsTx(hash))
-            return false;
-
-        MapPrevTx mapInputs;
-        map<uint256, CTxIndex> mapUnused;
-        bool fInvalid = false;
-        if (!tx.FetchInputs(txdb, mapUnused, false, false, mapInputs, fInvalid))
+        if (!fTxIndex)
         {
-            if (fInvalid)
-                return error("AcceptToMemoryPool : FetchInputs found invalid tx %s", hash.ToString().substr(0,10).c_str());
-            if (pfMissingInputs)
-                *pfMissingInputs = true;
-            return false;
-        }
-
-        // Check for non-standard pay-to-script-hash in inputs
-        if (!tx.AreInputsStandard(mapInputs) && !fTestNet)
-            return error("AcceptToMemoryPool : nonstandard transaction input");
-
-        // Note: if you modify this code to accept non-standard transactions, then
-        // you should add code here to check that the transaction does a
-        // reasonable number of ECDSA signature verifications.
-
-        int64_t nFees = tx.GetValueIn(mapInputs)-tx.GetValueOut();
-        unsigned int nSize = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
-
-        // Don't accept it if it can't get into a block
-        int64_t txMinFee = tx.GetMinFee(1000, GMF_RELAY, nSize);
-        if (nFees < txMinFee)
-            return error("AcceptToMemoryPool : not enough fees %s, %"PRId64" < %"PRId64,
-                         hash.ToString().c_str(),
-                         nFees, txMinFee);
-
-        // Continuously rate-limit free transactions
-        // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
-        // be annoying or make others' transactions take longer to confirm.
-        if (nFees < MIN_RELAY_TX_FEE)
-        {
-            static CCriticalSection cs;
-            static double dFreeCount;
-            static int64_t nLastTime;
-            int64_t nNow = GetTime();
-
+            // light-wallet phase 2: UTXO-only mempool validation (no txindex required)
+            for (unsigned int n = 0; n < tx.vout.size(); n++)
             {
-                LOCK(pool.cs);
-                // Use an exponentially decaying ~10-minute window:
-                dFreeCount *= pow(1.0 - 1.0/600.0, (double)(nNow - nLastTime));
-                nLastTime = nNow;
-                // -limitfreerelay unit is thousand-bytes-per-minute
-                // At default rate it would take over a month to fill 1GB
-                if (dFreeCount > GetArg("-limitfreerelay", 15)*10*1000 && !IsFromMe(tx))
-                    return error("AcceptToMemoryPool : free transaction rejected by rate limiter");
-                if (fDebug)
-                    printf("Rate limit dFreeCount: %g => %g\n", dFreeCount, dFreeCount+nSize);
-                dFreeCount += nSize;
+                if (!tx.vout[n].IsEmpty() && txdb.ExistsUTXO(COutPoint(hash, n)))
+                    return false;
+            }
+
+            int64_t nValueIn = 0;
+            vector<CTxOut> vPrevOuts;
+            vPrevOuts.reserve(tx.vin.size());
+            for (unsigned int i = 0; i < tx.vin.size(); i++)
+            {
+                const COutPoint& prevout = tx.vin[i].prevout;
+                CUTXOEntry utxo;
+                if (txdb.ReadUTXO(prevout, utxo))
+                {
+                    if ((utxo.IsCoinBase() || utxo.IsCoinStake()) && pindexBest &&
+                        (pindexBest->nHeight + 1 - utxo.nHeight) < nCoinbaseMaturity)
+                        return error("AcceptToMemoryPool : tried to spend immature coinbase/coinstake");
+                    if (utxo.nTxTime > tx.nTime)
+                        return error("AcceptToMemoryPool : tx timestamp earlier than input");
+                    nValueIn += utxo.txout.nValue;
+                    if (!MoneyRange(utxo.txout.nValue) || !MoneyRange(nValueIn))
+                        return error("AcceptToMemoryPool : input value out of range");
+                    vPrevOuts.push_back(utxo.txout);
+                }
+                else
+                {
+                    CTransaction txPrevMem;
+                    if (!mempool.lookup(prevout.hash, txPrevMem))
+                    {
+                        if (pfMissingInputs)
+                            *pfMissingInputs = true;
+                        return false;
+                    }
+                    if (prevout.n >= txPrevMem.vout.size())
+                        return error("AcceptToMemoryPool : prevout.n out of range");
+                    if (txPrevMem.nTime > tx.nTime)
+                        return error("AcceptToMemoryPool : tx timestamp earlier than mempool input");
+                    const CTxOut& prevOut = txPrevMem.vout[prevout.n];
+                    nValueIn += prevOut.nValue;
+                    if (!MoneyRange(prevOut.nValue) || !MoneyRange(nValueIn))
+                        return error("AcceptToMemoryPool : mempool input value out of range");
+                    vPrevOuts.push_back(prevOut);
+                }
+            }
+
+            // Standard input check (mirrors AreInputsStandard)
+            if (!fTestNet)
+            {
+                for (unsigned int i = 0; i < tx.vin.size(); i++)
+                {
+                    vector<vector<unsigned char> > vSolutions;
+                    txnouttype whichType;
+                    if (!Solver(vPrevOuts[i].scriptPubKey, whichType, vSolutions))
+                        return error("AcceptToMemoryPool : nonstandard transaction input");
+                    int nArgsExpected = ScriptSigArgsExpected(whichType, vSolutions);
+                    if (nArgsExpected < 0)
+                        return error("AcceptToMemoryPool : nonstandard transaction input");
+                    vector<vector<unsigned char> > stack;
+                    if (!EvalScript(stack, tx.vin[i].scriptSig, tx, i, 0))
+                        return error("AcceptToMemoryPool : nonstandard transaction input");
+                    if (whichType == TX_SCRIPTHASH)
+                    {
+                        if (stack.empty())
+                            return error("AcceptToMemoryPool : nonstandard transaction input");
+                        CScript subscript(stack.back().begin(), stack.back().end());
+                        vector<vector<unsigned char> > vSolutions2;
+                        txnouttype whichType2;
+                        if (!Solver(subscript, whichType2, vSolutions2) || whichType2 == TX_SCRIPTHASH)
+                            return error("AcceptToMemoryPool : nonstandard transaction input");
+                        int tmpExpected = ScriptSigArgsExpected(whichType2, vSolutions2);
+                        if (tmpExpected < 0)
+                            return error("AcceptToMemoryPool : nonstandard transaction input");
+                        nArgsExpected += tmpExpected;
+                    }
+                    if (stack.size() != (unsigned int)nArgsExpected)
+                        return error("AcceptToMemoryPool : nonstandard transaction input");
+                }
+            }
+
+            int64_t nFees = nValueIn - tx.GetValueOut();
+            if (nFees < 0)
+                return error("AcceptToMemoryPool : value in < value out");
+            unsigned int nSize = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+            int64_t txMinFee = tx.GetMinFee(1000, GMF_RELAY, nSize);
+            if (nFees < txMinFee)
+                return error("AcceptToMemoryPool : not enough fees %s, %"PRId64" < %"PRId64,
+                             hash.ToString().c_str(), nFees, txMinFee);
+
+            if (nFees < MIN_RELAY_TX_FEE)
+            {
+                static CCriticalSection cs;
+                static double dFreeCount;
+                static int64_t nLastTime;
+                int64_t nNow = GetTime();
+                {
+                    LOCK(pool.cs);
+                    dFreeCount *= pow(1.0 - 1.0/600.0, (double)(nNow - nLastTime));
+                    nLastTime = nNow;
+                    if (dFreeCount > GetArg("-limitfreerelay", 15)*10*1000 && !IsFromMe(tx))
+                        return error("AcceptToMemoryPool : free transaction rejected by rate limiter");
+                    dFreeCount += nSize;
+                }
+            }
+
+            for (unsigned int i = 0; i < tx.vin.size(); i++)
+            {
+                if (!VerifyScript(tx.vin[i].scriptSig, vPrevOuts[i].scriptPubKey, tx, i, 0))
+                    return error("AcceptToMemoryPool : VerifyScript failed %s", hash.ToString().substr(0,10).c_str());
             }
         }
-
-        // Check against previous transactions
-        // This is done last to help prevent CPU exhaustion denial-of-service attacks.
-        if (!tx.ConnectInputs(txdb, mapInputs, mapUnused, CDiskTxPos(1,1,1), pindexBest, false, false))
+        else
         {
-            return error("AcceptToMemoryPool : ConnectInputs failed %s", hash.ToString().substr(0,10).c_str());
+            // do we already have it?
+            if (txdb.ContainsTx(hash))
+                return false;
+
+            MapPrevTx mapInputs;
+            map<uint256, CTxIndex> mapUnused;
+            bool fInvalid = false;
+            if (!tx.FetchInputs(txdb, mapUnused, false, false, mapInputs, fInvalid))
+            {
+                if (fInvalid)
+                    return error("AcceptToMemoryPool : FetchInputs found invalid tx %s", hash.ToString().substr(0,10).c_str());
+                if (pfMissingInputs)
+                    *pfMissingInputs = true;
+                return false;
+            }
+
+            // Check for non-standard pay-to-script-hash in inputs
+            if (!tx.AreInputsStandard(mapInputs) && !fTestNet)
+                return error("AcceptToMemoryPool : nonstandard transaction input");
+
+            // Note: if you modify this code to accept non-standard transactions, then
+            // you should add code here to check that the transaction does a
+            // reasonable number of ECDSA signature verifications.
+
+            int64_t nFees = tx.GetValueIn(mapInputs)-tx.GetValueOut();
+            unsigned int nSize = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+
+            // Don't accept it if it can't get into a block
+            int64_t txMinFee = tx.GetMinFee(1000, GMF_RELAY, nSize);
+            if (nFees < txMinFee)
+                return error("AcceptToMemoryPool : not enough fees %s, %"PRId64" < %"PRId64,
+                             hash.ToString().c_str(),
+                             nFees, txMinFee);
+
+            // Continuously rate-limit free transactions
+            // This mitigates 'penny-flooding' -- sending thousands of free transactions just to
+            // be annoying or make others' transactions take longer to confirm.
+            if (nFees < MIN_RELAY_TX_FEE)
+            {
+                static CCriticalSection cs;
+                static double dFreeCount;
+                static int64_t nLastTime;
+                int64_t nNow = GetTime();
+
+                {
+                    LOCK(pool.cs);
+                    // Use an exponentially decaying ~10-minute window:
+                    dFreeCount *= pow(1.0 - 1.0/600.0, (double)(nNow - nLastTime));
+                    nLastTime = nNow;
+                    // -limitfreerelay unit is thousand-bytes-per-minute
+                    // At default rate it would take over a month to fill 1GB
+                    if (dFreeCount > GetArg("-limitfreerelay", 15)*10*1000 && !IsFromMe(tx))
+                        return error("AcceptToMemoryPool : free transaction rejected by rate limiter");
+                    if (fDebug)
+                        printf("Rate limit dFreeCount: %g => %g\n", dFreeCount, dFreeCount+nSize);
+                    dFreeCount += nSize;
+                }
+            }
+
+            // Check against previous transactions
+            // This is done last to help prevent CPU exhaustion denial-of-service attacks.
+            if (!tx.ConnectInputs(txdb, mapInputs, mapUnused, CDiskTxPos(1,1,1), pindexBest, false, false))
+            {
+                return error("AcceptToMemoryPool : ConnectInputs failed %s", hash.ToString().substr(0,10).c_str());
+            }
         }
     }
 
@@ -924,6 +1044,8 @@ bool GetTransaction(const uint256 &hash, CTransaction &tx, uint256 &hashBlock)
                 return true;
             }
         }
+        if (!fTxIndex)
+            return false;
         CTxDB txdb("r");
         CTxIndex txindex;
         if (tx.ReadFromDisk(txdb, COutPoint(hash, 0), txindex))
@@ -1230,6 +1352,9 @@ void CBlock::UpdateTime(const CBlockIndex* pindexPrev)
 
 bool CTransaction::DisconnectInputs(CTxDB& txdb)
 {
+    if (!fTxIndex)
+        return true; // UTXO + undo revert handled by CBlock::DisconnectBlock
+
     // Relinquish previous transactions' spent pointers
     if (!IsCoinBase())
     {
@@ -1569,11 +1694,23 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
         // Now that the whole chain is irreversibly beyond that time it is applied to all blocks except the
         // two in the chain that violate it. This prevents exploiting the issue against nodes in their
         // initial block download.
-        CTxIndex txindexOld;
-        if (txdb.ReadTxIndex(hashTx, txindexOld)) {
-            BOOST_FOREACH(CDiskTxPos &pos, txindexOld.vSpent)
-                if (pos.IsNull())
+        if (fTxIndex)
+        {
+            CTxIndex txindexOld;
+            if (txdb.ReadTxIndex(hashTx, txindexOld)) {
+                BOOST_FOREACH(CDiskTxPos &pos, txindexOld.vSpent)
+                    if (pos.IsNull())
+                        return false;
+            }
+        }
+        else
+        {
+            // BIP30 check via live UTXO set (no txindex required)
+            for (unsigned int n = 0; n < tx.vout.size(); n++)
+            {
+                if (!tx.vout[n].IsEmpty() && (mapAddedUTXO.count(COutPoint(hashTx, n)) || txdb.ExistsUTXO(COutPoint(hashTx, n))))
                     return false;
+            }
         }
 
         nSigOps += tx.GetLegacySigOpCount();
@@ -1585,11 +1722,94 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
         if (!fJustCheck)
             nTxPos += ::GetSerializeSize(tx, SER_DISK, CLIENT_VERSION);
 
-        MapPrevTx mapInputs;
         if (tx.IsCoinBase())
+        {
             nValueOut += tx.GetValueOut();
+        }
+        else if (!fTxIndex)
+        {
+            // light-wallet phase 2: validate inputs strictly from UTXO chainstate
+            int64_t nTxValueIn = 0;
+            for (unsigned int i = 0; i < tx.vin.size(); i++)
+            {
+                const CTxIn& txin = tx.vin[i];
+                if (setErasedUTXO.count(txin.prevout))
+                    return error("ConnectBlock() : double-spend of %s", txin.prevout.ToString().c_str());
+
+                CUTXOEntry prevEntry;
+                map<COutPoint, CUTXOEntry>::iterator itAdded = mapAddedUTXO.find(txin.prevout);
+                bool fIntraBlock = (itAdded != mapAddedUTXO.end());
+                if (fIntraBlock)
+                {
+                    prevEntry = itAdded->second;
+                }
+                else if (!txdb.ReadUTXO(txin.prevout, prevEntry))
+                {
+                    return error("ConnectBlock() : UTXO %s not found", txin.prevout.ToString().c_str());
+                }
+
+                // Coinbase/coinstake maturity check by block height
+                if ((prevEntry.IsCoinBase() || prevEntry.IsCoinStake()) &&
+                    (pindex->nHeight - prevEntry.nHeight) < nCoinbaseMaturity)
+                    return error("ConnectBlock() : tried to spend %s at depth %d",
+                                 prevEntry.IsCoinBase() ? "coinbase" : "coinstake",
+                                 pindex->nHeight - prevEntry.nHeight);
+
+                // ppcoin: transaction timestamp rule
+                if (prevEntry.nTxTime > tx.nTime)
+                    return DoS(100, error("ConnectBlock() : transaction timestamp earlier than input transaction"));
+
+                nTxValueIn += prevEntry.txout.nValue;
+                if (!MoneyRange(prevEntry.txout.nValue) || !MoneyRange(nTxValueIn))
+                    return DoS(100, error("ConnectBlock() : txin values out of range"));
+
+                if (prevEntry.txout.scriptPubKey.IsPayToScriptHash())
+                {
+                    nSigOps += prevEntry.txout.scriptPubKey.GetSigOpCount(txin.scriptSig);
+                    if (nSigOps > MAX_BLOCK_SIGOPS)
+                        return DoS(100, error("ConnectBlock() : too many sigops"));
+                }
+
+                if (!(nBestHeight < Checkpoints::GetTotalBlocksEstimate()))
+                {
+                    if (!VerifyScript(txin.scriptSig, prevEntry.txout.scriptPubKey, tx, i, 0))
+                        return DoS(100, error("ConnectBlock() : %s VerifyScript failed", hashTx.ToString().substr(0,10).c_str()));
+                }
+
+                if (fIntraBlock)
+                {
+                    mapAddedUTXO.erase(itAdded);
+                }
+                else
+                {
+                    if (!fJustCheck)
+                        vUndo.push_back(make_pair(txin.prevout, prevEntry));
+                    setErasedUTXO.insert(txin.prevout);
+                }
+            }
+
+            int64_t nTxValueOut = tx.GetValueOut();
+            nValueIn += nTxValueIn;
+            nValueOut += nTxValueOut;
+            if (!tx.IsCoinStake())
+            {
+                if (nTxValueIn < nTxValueOut)
+                    return DoS(100, error("ConnectBlock() : %s value in < value out", hashTx.ToString().substr(0,10).c_str()));
+                int64_t nTxFee = nTxValueIn - nTxValueOut;
+                if (nTxFee < tx.GetMinFee())
+                    return DoS(100, error("ConnectBlock() : %s not paying required fee", hashTx.ToString().substr(0,10).c_str()));
+                nFees += nTxFee;
+                if (!MoneyRange(nFees))
+                    return DoS(100, error("ConnectBlock() : nFees out of range"));
+            }
+            else
+            {
+                nStakeReward = nTxValueOut - nTxValueIn;
+            }
+        }
         else
         {
+            MapPrevTx mapInputs;
             bool fInvalid;
             if (!tx.FetchInputs(txdb, mapQueuedChanges, true, false, mapInputs, fInvalid))
                 return false;
@@ -1635,7 +1855,8 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
             }
         }
 
-        if (!fJustCheck)
+        // Always update pending UTXO adds when !fTxIndex (needed for intra-block spends) or when committing
+        if (!fTxIndex || !fJustCheck)
         {
             bool fCB = tx.IsCoinBase();
             bool fCS = tx.IsCoinStake();
@@ -1650,7 +1871,8 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
             }
         }
 
-        mapQueuedChanges[hashTx] = CTxIndex(posThisTx, tx.vout.size());
+        if (fTxIndex)
+            mapQueuedChanges[hashTx] = CTxIndex(posThisTx, tx.vout.size());
     }
 
     if (IsProofOfWork())
@@ -1684,11 +1906,14 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
     if (fJustCheck)
         return true;
 
-    // Write queued txindex changes
-    for (map<uint256, CTxIndex>::iterator mi = mapQueuedChanges.begin(); mi != mapQueuedChanges.end(); ++mi)
+    // Write queued txindex changes (skipped when -txindex=0)
+    if (fTxIndex)
     {
-        if (!txdb.UpdateTxIndex((*mi).first, (*mi).second))
-            return error("ConnectBlock() : UpdateTxIndex failed");
+        for (map<uint256, CTxIndex>::iterator mi = mapQueuedChanges.begin(); mi != mapQueuedChanges.end(); ++mi)
+        {
+            if (!txdb.UpdateTxIndex((*mi).first, (*mi).second))
+                return error("ConnectBlock() : UpdateTxIndex failed");
+        }
     }
 
     // light-wallet phase 1: commit UTXO additions, erasures, and block undo atomically
@@ -1937,6 +2162,9 @@ bool CBlock::SetBestChain(CTxDB& txdb, CBlockIndex* pindexNew)
       CBigNum(nBestChainTrust).ToString().c_str(),
       nBestBlockTrust.Get64(),
       DateTimeStrFormat("%x %H:%M:%S", pindexBest->GetBlockTime()).c_str());
+
+    if (nPruneTargetMB > 0)
+        PruneBlockFiles();
 
     // Check the version of the last 100 blocks to see if we need to upgrade:
     if (!fIsInitialDownload)
@@ -2565,10 +2793,86 @@ FILE* OpenBlockFile(unsigned int nFile, unsigned int nBlockPos, const char* pszM
 }
 
 static unsigned int nCurrentBlockFile = 1;
+static unsigned int nLastPrunedFile = 0;
+static int nLastPrunedUndoHeight = 0;
+static const long MAX_PRUNE_BLOCKFILE_SIZE = 16 * 1024 * 1024; // 16 MB per blk file when pruning
+static const int MIN_PRUNE_KEEP_BLOCKS = 288; // ~9.6h safety window (> 2.8x nCoinbaseMaturity)
+
+void SetCurrentBlockFile(unsigned int nFile)
+{
+    if (nFile > nCurrentBlockFile)
+        nCurrentBlockFile = nFile;
+}
+
+bool IsBlockFilePruned(unsigned int nFile)
+{
+    return (nPruneTargetMB > 0) && !filesystem::exists(BlockFilePath(nFile));
+}
+
+void PruneBlockFiles()
+{
+    if (nPruneTargetMB == 0 || pindexBest == NULL)
+        return;
+
+    // 1. Prune old blk000*.dat files strictly older than both the target tail and safety window
+    if (nCurrentBlockFile > 3)
+    {
+        unsigned int nKeepFiles = (unsigned int)(nPruneTargetMB / 16);
+        if (nKeepFiles < 3)
+            nKeepFiles = 3;
+        unsigned int nCutoffFile = (nCurrentBlockFile > nKeepFiles) ? (nCurrentBlockFile - nKeepFiles) : 1;
+
+        CBlockIndex* pindexSafe = pindexBest;
+        for (int i = 0; i < MIN_PRUNE_KEEP_BLOCKS && pindexSafe->pprev; i++)
+            pindexSafe = pindexSafe->pprev;
+        if (pindexSafe->nFile < nCutoffFile)
+            nCutoffFile = pindexSafe->nFile;
+
+        for (unsigned int f = nLastPrunedFile + 1; f < nCutoffFile; f++)
+        {
+            filesystem::path pathBlk = BlockFilePath(f);
+            if (filesystem::exists(pathBlk))
+            {
+                boost::system::error_code ec;
+                filesystem::remove(pathBlk, ec);
+                if (!ec)
+                    printf("PruneBlockFiles(): removed %s\n", pathBlk.filename().string().c_str());
+                else
+                    printf("PruneBlockFiles(): failed removing %s: %s\n", pathBlk.filename().string().c_str(), ec.message().c_str());
+            }
+            nLastPrunedFile = f;
+        }
+    }
+
+    // 2. Periodically expire old block undo records past MIN_PRUNE_KEEP_BLOCKS
+    int nSafeHeight = nBestHeight - MIN_PRUNE_KEEP_BLOCKS;
+    if (nSafeHeight > nLastPrunedUndoHeight + 100)
+    {
+        CTxDB txdb("r+");
+        if (txdb.TxnBegin())
+        {
+            int nStopHeight = nLastPrunedUndoHeight;
+            if (nLastPrunedUndoHeight == 0 && nSafeHeight > 500)
+                nStopHeight = nSafeHeight - 500; // avoid huge single batch on restart
+            CBlockIndex* p = FindBlockByHeight(nSafeHeight);
+            int nNewLast = nSafeHeight;
+            while (p && p->nHeight > nStopHeight)
+            {
+                txdb.EraseBlockUndo(p->GetBlockHash());
+                p = p->pprev;
+            }
+            if (txdb.TxnCommit())
+                nLastPrunedUndoHeight = nNewLast;
+            else
+                txdb.TxnAbort();
+        }
+    }
+}
 
 FILE* AppendBlockFile(unsigned int& nFileRet)
 {
     nFileRet = 0;
+    long nMaxFileSize = (nPruneTargetMB > 0) ? MAX_PRUNE_BLOCKFILE_SIZE : (long)(0x7F000000 - MAX_SIZE);
     while (true)
     {
         FILE* file = OpenBlockFile(nCurrentBlockFile, 0, "ab");
@@ -2577,7 +2881,7 @@ FILE* AppendBlockFile(unsigned int& nFileRet)
         if (fseek(file, 0, SEEK_END) != 0)
             return NULL;
         // FAT32 file size max 4GB, fseek and ftell max 2GB, so we must stay under 2GB
-        if (ftell(file) < (long)(0x7F000000 - MAX_SIZE))
+        if (ftell(file) < nMaxFileSize)
         {
             nFileRet = nCurrentBlockFile;
             return file;
