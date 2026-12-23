@@ -4,6 +4,7 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 #include "txdb.h"
 #include "walletdb.h"
+#include "smessage.h"
 #include "bitcoinrpc.h"
 #include "net.h"
 #include "init.h"
@@ -13,7 +14,7 @@
 #include "zerocoin/ZeroTest.h"
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
-#include <boost/filesystem/convenience.hpp>
+#include <boost/filesystem.hpp>
 #include <boost/interprocess/sync/file_lock.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <openssl/crypto.h>
@@ -84,6 +85,7 @@ void Shutdown(void* parg)
         nTransactionsUpdated++;
 //        CTxDB().Close();
         bitdb.Flush(false);
+        SecureMsgShutdown();
         StopNode();
         bitdb.Flush(true);
         boost::filesystem::remove(GetPidFile());
@@ -170,7 +172,14 @@ bool AppInit(int argc, char* argv[])
             exit(ret);
         }
 
+        fprintf(stderr, "  [*] Initializing BlockChainCoinX node & loading blockchain...\n");
+        fflush(stdout);
+
         fRet = AppInit2();
+        if (fRet)
+        {
+            fprintf(stderr, "  [+] Node running! Press Ctrl+C or run 'blockchaincoinxd stop' to exit.\n\n");
+        }
     }
     catch (std::exception& e) {
         PrintException(&e, "AppInit()");
@@ -185,6 +194,29 @@ bool AppInit(int argc, char* argv[])
 extern void noui_connect();
 int main(int argc, char* argv[])
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
+    // Print XCCX ASCII banner on daemon launch (skip when running single RPC subcommands)
+    bool fIsRpcCmd = false;
+    for (int i = 1; i < argc; i++)
+        if (argv[i][0] != '-' && argv[i][0] != '/')
+            fIsRpcCmd = true;
+
+    if (!fIsRpcCmd)
+    {
+        fprintf(stderr, "\n");
+        fprintf(stderr, " __   __  _____   _____  __   __\n");
+        fprintf(stderr, " \\ \\ / / / ____| / ____| \\ \\ / /\n");
+        fprintf(stderr, "  \\ V / | |     | |       \\ V / \n");
+        fprintf(stderr, "   > <  | |     | |        > <  \n");
+        fprintf(stderr, "  / . \\ | |____ | |____   / . \\ \n");
+        fprintf(stderr, " /_/ \\_\\ \\_____| \\_____| /_/ \\_\\\n");
+        fprintf(stderr, "  BlockChainCoinX (XCCX) Daemon %s\n", FormatFullVersion().c_str());
+        fprintf(stderr, "  ShadowSend Encrypted Messaging & PoW/PoS Node\n\n");
+        fflush(stderr);
+    }
+
     bool fRet = false;
 
     // Connect bitcoind signal handlers
@@ -499,7 +531,7 @@ bool AppInit2()
     std::string strWalletFileName = GetArg("-wallet", "wallet.dat");
 
     // strWalletFileName must be a plain filename without a directory
-    if (strWalletFileName != boost::filesystem::basename(strWalletFileName) + boost::filesystem::extension(strWalletFileName))
+    if (strWalletFileName != boost::filesystem::path(strWalletFileName).filename().string())
         return InitError(strprintf(_("Wallet %s resides outside data directory %s."), strWalletFileName.c_str(), strDataDir.c_str()));
 
     // Make sure only a single Bitcoin process is using the data directory.
@@ -908,6 +940,8 @@ bool AppInit2()
 
     if (!NewThread(StartNode, NULL))
         InitError(_("Error: could not start node"));
+
+    SecureMsgStart(GetBoolArg("-nosmsg", false), GetBoolArg("-scansmsg", false));
 
     if (fServer)
         NewThread(ThreadRPCServer, NULL);

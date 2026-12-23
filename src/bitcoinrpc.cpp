@@ -10,11 +10,13 @@
 #include "base58.h"
 #include "bitcoinrpc.h"
 #include "db.h"
+#include "smessage.h"
 
 #undef printf
 #include <boost/asio.hpp>
 #include <boost/asio/ip/v6_only.hpp>
-#include <boost/bind.hpp>
+#include <boost/bind/bind.hpp>
+using namespace boost::placeholders;
 #include <boost/filesystem.hpp>
 #include <boost/foreach.hpp>
 #include <boost/iostreams/concepts.hpp>
@@ -42,7 +44,7 @@ void ThreadRPCServer3(void* parg);
 
 static inline unsigned short GetDefaultRPCPort()
 {
-    return GetBoolArg("-testnet", false) ? 43090 : 33090;
+    return GetBoolArg("-testnet", false) ? 43100 : 33100;
 }
 
 Object JSONRPCError(int code, const string& message)
@@ -251,6 +253,19 @@ static const CRPCCommand vRPCCommands[] =
     { "walletpassphrase",       &walletpassphrase,       true,   false },
     { "walletpassphrasechange", &walletpassphrasechange, false,  false },
     { "walletlock",             &walletlock,             true,   false },
+    { "smsgenable",             &smsgenable,             true,   false },
+    { "smsgdisable",            &smsgdisable,            true,   false },
+    { "smsgoptions",            &smsgoptions,            true,   false },
+    { "smsglocalkeys",          &smsglocalkeys,          true,   false },
+    { "smsgscanchain",          &smsgscanchain,          true,   false },
+    { "smsgscanbuckets",        &smsgscanbuckets,        true,   false },
+    { "smsgaddkey",             &smsgaddkey,             true,   false },
+    { "smsggetpubkey",          &smsggetpubkey,          true,   false },
+    { "smsgsend",               &smsgsend,               true,   false },
+    { "smsgsendanon",           &smsgsendanon,           true,   false },
+    { "smsginbox",              &smsginbox,              true,   false },
+    { "smsgoutbox",             &smsgoutbox,             true,   false },
+    { "smsgbuckets",            &smsgbuckets,            true,   false },
     { "encryptwallet",          &encryptwallet,          false,  false },
     { "validateaddress",        &validateaddress,        true,   false },
     { "validatepubkey",         &validatepubkey,         true,   false },
@@ -533,6 +548,16 @@ void ErrorReply(std::ostream& stream, const Object& objError, const Value& id)
 bool ClientAllowed(const boost::asio::ip::address& address)
 {
     // Make sure that IPv4-compatible and IPv4-mapped IPv6 addresses are treated as IPv4 addresses
+#if BOOST_VERSION >= 106600
+    if (address.is_v6()
+     && address.to_v6().is_v4_mapped())
+        return ClientAllowed(asio::ip::make_address_v4(asio::ip::v4_mapped, address.to_v6()));
+
+    if (address == asio::ip::address_v4::loopback()
+     || address == asio::ip::address_v6::loopback()
+     || (address.is_v4()
+      && (address.to_v4().to_uint() & 0xff000000) == 0x7f000000))
+#else
     if (address.is_v6()
      && (address.to_v6().is_v4_compatible()
       || address.to_v6().is_v4_mapped()))
@@ -541,8 +566,8 @@ bool ClientAllowed(const boost::asio::ip::address& address)
     if (address == asio::ip::address_v4::loopback()
      || address == asio::ip::address_v6::loopback()
      || (address.is_v4()
-         // Check whether IPv4 addresses match 127.0.0.0/8 (loopback subnet)
       && (address.to_v4().to_ulong() & 0xff000000) == 0x7f000000))
+#endif
         return true;
 
     const string strAddress = address.to_string();
@@ -585,10 +610,20 @@ public:
     }
     bool connect(const std::string& server, const std::string& port)
     {
+        #if BOOST_VERSION >= 106600
+        ip::tcp::resolver resolver(stream.get_executor());
+#else
         ip::tcp::resolver resolver(stream.get_io_service());
+#endif
+#if BOOST_VERSION >= 106600
+        auto endpoints = resolver.resolve(server, port);
+        auto endpoint_iterator = endpoints.begin();
+        auto end = endpoints.end();
+#else
         ip::tcp::resolver::query query(server.c_str(), port.c_str());
         ip::tcp::resolver::iterator endpoint_iterator = resolver.resolve(query);
         ip::tcp::resolver::iterator end;
+#endif
         boost::system::error_code error = asio::error::host_not_found;
         while (error && endpoint_iterator != end)
         {
@@ -621,7 +656,11 @@ class AcceptedConnectionImpl : public AcceptedConnection
 {
 public:
     AcceptedConnectionImpl(
+            #if BOOST_VERSION >= 106600
+            const asio::any_io_executor& io_service,
+#else
             asio::io_service& io_service,
+#endif
             ssl::context &context,
             bool fUseSSL) :
         sslStream(io_service, context),
@@ -691,7 +730,11 @@ static void RPCListen(boost::shared_ptr< basic_socket_acceptor<Protocol, SocketA
                    const bool fUseSSL)
 {
     // Accept connection
+#if BOOST_VERSION >= 106600
+    AcceptedConnectionImpl<Protocol>* conn = new AcceptedConnectionImpl<Protocol>(acceptor->get_executor(), context, fUseSSL);
+#else
     AcceptedConnectionImpl<Protocol>* conn = new AcceptedConnectionImpl<Protocol>(acceptor->get_io_service(), context, fUseSSL);
+#endif
 
     acceptor->async_accept(
             conn->sslStream.lowest_layer(),
@@ -785,25 +828,43 @@ void ThreadRPCServer2(void* parg)
 
     const bool fUseSSL = GetBoolArg("-rpcssl");
 
+#if BOOST_VERSION >= 106600
+#if BOOST_VERSION >= 106600
+#if BOOST_VERSION >= 106600
+    asio::io_context io_service;
+    ssl::context context(ssl::context::sslv23);
+#else
     asio::io_service io_service;
-
     ssl::context context(io_service, ssl::context::sslv23);
+#endif
+#else
+    asio::io_service io_service;
+    ssl::context context(io_service, ssl::context::sslv23);
+#endif
+#else
+    asio::io_service io_service;
+    ssl::context context(io_service, ssl::context::sslv23);
+#endif
     if (fUseSSL)
     {
         context.set_options(ssl::context::no_sslv2);
 
         filesystem::path pathCertFile(GetArg("-rpcsslcertificatechainfile", "server.cert"));
-        if (!pathCertFile.is_complete()) pathCertFile = filesystem::path(GetDataDir()) / pathCertFile;
+        if (!pathCertFile.is_absolute()) pathCertFile = filesystem::path(GetDataDir()) / pathCertFile;
         if (filesystem::exists(pathCertFile)) context.use_certificate_chain_file(pathCertFile.string());
         else printf("ThreadRPCServer ERROR: missing server certificate file %s\n", pathCertFile.string().c_str());
 
         filesystem::path pathPKFile(GetArg("-rpcsslprivatekeyfile", "server.pem"));
-        if (!pathPKFile.is_complete()) pathPKFile = filesystem::path(GetDataDir()) / pathPKFile;
+        if (!pathPKFile.is_absolute()) pathPKFile = filesystem::path(GetDataDir()) / pathPKFile;
         if (filesystem::exists(pathPKFile)) context.use_private_key_file(pathPKFile.string(), ssl::context::pem);
         else printf("ThreadRPCServer ERROR: missing server private key file %s\n", pathPKFile.string().c_str());
 
         string strCiphers = GetArg("-rpcsslciphers", "TLSv1+HIGH:!SSLv2:!aNULL:!eNULL:!AH:!3DES:@STRENGTH");
+        #if BOOST_VERSION >= 106600
+        SSL_CTX_set_cipher_list(context.native_handle(), strCiphers.c_str());
+#else
         SSL_CTX_set_cipher_list(context.impl(), strCiphers.c_str());
+#endif
     }
 
     // Try a dual IPv6/IPv4 socket, falling back to separate IPv4 and IPv6 sockets
@@ -826,7 +887,11 @@ void ThreadRPCServer2(void* parg)
         acceptor->set_option(boost::asio::ip::v6_only(loopback), v6_only_error);
 
         acceptor->bind(endpoint);
+#if BOOST_VERSION >= 106600
+        acceptor->listen(socket_base::max_listen_connections);
+#else
         acceptor->listen(socket_base::max_connections);
+#endif
 
         RPCListen(acceptor, context, fUseSSL);
         // Cancel outstanding listen-requests for this acceptor when shutting down
@@ -852,7 +917,11 @@ void ThreadRPCServer2(void* parg)
             acceptor->open(endpoint.protocol());
             acceptor->set_option(boost::asio::ip::tcp::acceptor::reuse_address(true));
             acceptor->bind(endpoint);
-            acceptor->listen(socket_base::max_connections);
+    #if BOOST_VERSION >= 106600
+        acceptor->listen(socket_base::max_listen_connections);
+#else
+        acceptor->listen(socket_base::max_connections);
+#endif
 
             RPCListen(acceptor, context, fUseSSL);
             // Cancel outstanding listen-requests for this acceptor when shutting down
@@ -1097,8 +1166,13 @@ Object CallRPC(const string& strMethod, const Array& params)
 
     // Connect to localhost
     bool fUseSSL = GetBoolArg("-rpcssl");
+#if BOOST_VERSION >= 106600
+    asio::io_context io_service;
+    ssl::context context(ssl::context::sslv23);
+#else
     asio::io_service io_service;
     ssl::context context(io_service, ssl::context::sslv23);
+#endif
     context.set_options(ssl::context::no_sslv2);
     asio::ssl::stream<asio::ip::tcp::socket> sslStream(io_service, context);
     SSLIOStreamDevice<asio::ip::tcp> d(sslStream, fUseSSL);

@@ -73,6 +73,11 @@ enum
 {
     MSG_TX = 1,
     MSG_BLOCK,
+    // Secure Messaging
+    MSG_SMSG_SEND,
+    MSG_SMSG_RECEIVE,
+    MSG_SMSG_WANT,
+    MSG_SMSG_MSG,
 };
 
 class CRequestTracker
@@ -186,10 +191,21 @@ public:
 
 
 
+struct SecMsgNode
+{
+    uint32_t nPeerId = 0;
+    int64_t ignoreUntil = 0;
+    bool fEnabled = false;
+    int64_t lastMatched = 0;
+    int64_t lastSeen = 0;
+    uint32_t nWakeCounter = 0;
+};
+
 /** Information about a peer */
 class CNode
 {
 public:
+    SecMsgNode smsgData;
     // socket
     uint64_t nServices;
     SOCKET hSocket;

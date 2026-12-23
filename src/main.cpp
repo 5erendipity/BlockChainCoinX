@@ -9,9 +9,11 @@
 #include "txdb.h"
 #include "net.h"
 #include "init.h"
+#include "smessage.h"
 #include "ui_interface.h"
 #include "kernel.h"
 #include "zerocoin/Zerocoin.h"
+#include "smessage.h"
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
@@ -2182,6 +2184,8 @@ bool CBlock::AcceptBlock()
         !std::equal(expect.begin(), expect.end(), vtx[0].vin[0].scriptSig.begin()))
         return DoS(100, error("AcceptBlock() : block height mismatch in coinbase"));
 
+    SecureMsgScanBlock(*this);
+
     // Write block to history file
     if (!CheckDiskSpace(::GetSerializeSize(*this, SER_DISK, CLIENT_VERSION)))
         return error("AcceptBlock() : out of disk space");
@@ -3489,6 +3493,10 @@ bool static ProcessMessage(CNode* pfrom, string strCommand, CDataStream& vRecv)
     }
 
 
+    else if (strCommand.size() >= 4 && strCommand.compare(0, 4, "smsg") == 0)
+    {
+        SecureMsgReceiveData(pfrom, strCommand, vRecv);
+    }
     else
     {
         // Ignore unknown commands for extensibility
@@ -3625,6 +3633,8 @@ bool SendMessages(CNode* pto, bool fSendTrickle)
         // Don't send anything until we get their version message
         if (pto->nVersion == 0)
             return true;
+
+        SecureMsgSendData(pto, fSendTrickle);
 
         // Keep-alive ping. We send a nonce of zero because we don't use it anywhere
         // right now.

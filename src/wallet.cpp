@@ -6,6 +6,7 @@
 #include "txdb.h"
 #include "wallet.h"
 #include "walletdb.h"
+#include "smessage.h"
 #include "crypter.h"
 #include "ui_interface.h"
 #include "base58.h"
@@ -16,7 +17,7 @@
 using namespace std;
 
 unsigned int nStakeSplitAge = 1 * 24 * 60 * 60;
-int64_t nStakeCombineThreshold = 100 * COIN;
+int64_t nStakeCombineThreshold = 50 * COIN;
 
 //////////////////////////////////////////////////////////////////////////////
 //
@@ -151,7 +152,10 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
             if (!crypter.Decrypt(pMasterKey.second.vchCryptedKey, vMasterKey))
                 return false;
             if (CCryptoKeyStore::Unlock(vMasterKey))
+            {
+                SecureMsgWalletUnlocked();
                 return true;
+            }
         }
     }
     return false;
@@ -1681,8 +1685,7 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
                 vwtxPrev.push_back(pcoin.first);
                 txNew.vout.push_back(CTxOut(0, scriptPubKeyOut));
 
-                if (GetWeight(block.GetBlockTime(), (int64_t)txNew.nTime) < nStakeSplitAge)
-                    txNew.vout.push_back(CTxOut(0, scriptPubKeyOut)); //split stake
+                // Split decision is handled by value threshold (> 150 coins) after combining inputs
                 if (fDebug && GetBoolArg("-printcoinstake"))
                     printf("CreateCoinStake : added kernel type=%d\n", whichType);
                 fKernelFound = true;
@@ -1742,9 +1745,11 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
         nCredit += nReward;
     }
 
-    // Set output amount
-    if (txNew.vout.size() == 3)
+    // Set output amount (split if total coinstake credit exceeds nStakeSplitThreshold, default 150 coins)
+    int64_t nStakeSplitThreshold = GetArg("-stakesplitthreshold", 150) * COIN;
+    if (nStakeSplitThreshold > 0 && nCredit > nStakeSplitThreshold)
     {
+        txNew.vout.push_back(CTxOut(0, txNew.vout[1].scriptPubKey));
         txNew.vout[1].nValue = (nCredit / 2 / CENT) * CENT;
         txNew.vout[2].nValue = nCredit - txNew.vout[1].nValue;
     }
@@ -1916,6 +1921,8 @@ bool CWallet::SetAddressBookName(const CTxDestination& address, const string& st
     }
     NotifyAddressBookChanged(this, address, strName, ::IsMine(*this, address),
                              (fUpdated ? CT_UPDATED : CT_NEW) );
+    if (::IsMine(*this, address))
+        SecureMsgWalletKeyChanged(CBitcoinAddress(address).ToString(), strName, (fUpdated ? CT_UPDATED : CT_NEW));
     if (!fFileBacked)
         return false;
     return CWalletDB(strWalletFile).WriteName(CBitcoinAddress(address).ToString(), strName);

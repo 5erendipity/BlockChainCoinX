@@ -113,10 +113,11 @@ protected:
     bool fSet;
     bool fCompressedPubKey;
 
-    void SetCompressedPubKey();
 
 public:
 
+    EC_KEY* GetECKey() { return pkey; }
+    void SetCompressedPubKey();
     void Reset();
 
     CKey();

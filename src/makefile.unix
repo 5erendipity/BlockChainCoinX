@@ -30,7 +30,7 @@ ARCH:=$(shell lscpu | head -n 1 | awk '{print $2}')
 DEFS=-DBOOST_SPIRIT_THREADSAFE
 
 # Include paths for compilation, using custom OpenSSL, Boost, and Berkeley DB
-DEFS += $(addprefix -I,$(CURDIR) $(CURDIR)/obj $(BOOST_INCLUDE_PATH) $(BDB_INCLUDE_PATH) $(OPENSSL_INCLUDE_PATH))
+DEFS += $(addprefix -I,$(CURDIR) $(CURDIR)/obj $(OPENSSL_INCLUDE_PATH) $(BOOST_INCLUDE_PATH) $(BDB_INCLUDE_PATH))
 LIBS = $(addprefix -L,$(BOOST_LIB_PATH) $(BDB_LIB_PATH) $(OPENSSL_LIB_PATH))
 
 LMODE = dynamic
@@ -122,6 +122,8 @@ OBJS= \
 	obj/miner.o \
 	obj/main.o \
 	obj/net.o \
+	obj/smessage.o \
+	obj/rpcsmessage.o \
 	obj/protocol.o \
 	obj/bitcoinrpc.o \
 	obj/rpcdump.o \

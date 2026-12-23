@@ -1,0 +1,43 @@
+Here is your saved checklist so you can jump straight back in whenever you boot back up:
+
+Current Progress Summary
+
+• Completed & Verified (~/releases/ on XCCX-BuildVM):
+	• Windows 64-bit GUI Wallet (blockchaincoinx-qt.exe): Fully static (Qt 4.8.7, Boost 1.55.0, OpenSSL 1.0.2u, BerkeleyDB 4.8.30.NC, LevelDB, MiniUPnPc 1.9, -static-libgcc -static-libstdc++), UPnP enabled (USE_UPNP=1), and zero DLL dependencies.
+	• Windows 64-bit CLI Daemon (blockchaincoinxd.exe): Fully static with UPnP enabled, custom splash screen, RPC fixes, and the 100-coin UTXO split/combine fix.
+
+Next Step Checklist: Build Matching Static Linux Daemon (blockchaincoinxd) with UPnP
+
+When you are ready on XCCX-BuildVM, run these commands in order:
+
+1. Save Your Windows Binaries (If Not Already in ~/releases/)
+
+bash
+mkdir -p ~/releases
+cp -f ~/BlockChainCoinX/release/blockchaincoinx-qt.exe ~/releases/
+cp -f ~/BlockChainCoinX/src/blockchaincoinxd.exe ~/releases/
+Use code with caution.
+
+2. Reset Environment & Rebuild leveldb for Linux
+
+bash
+unset CC CXX AR RANLIB
+cd ~/BlockChainCoinX/src/leveldb
+make clean
+CC=gcc CXX=g++ AR=ar RANLIB=ranlib OPT="-O2 -DNDEBUG" make libleveldb.a libmemenv.a -j$(nproc)
+Use code with caution.
+
+3. Compile & Strip Static Linux blockchaincoinxd with USE_UPNP=1
+
+bash
+cd ~/BlockChainCoinX/src
+mkdir -p obj/zerocoin
+make -f makefile.unix clean
+make -f makefile.unix STATIC=1 USE_UPNP=1 LDFLAGS="-static-libgcc -static-libstdc++" -j$(nproc)
+strip blockchaincoinxd
+cp blockchaincoinxd ~/releases/
+ldd ~/releases/blockchaincoinxd
+Use code with caution.
+(Note: If src/net.cpp throws a upnpDiscover argument-count error against Ubuntu 18.04's libminiupnpc-dev 1.9, paste that error line when we resume and we'll patch that single call.)
+Whenever you're back online and ready, let me know if you want to:
+Run the static Linux UPnP build aboveSet up a reusable build_all.sh release script that builds Linux and Windows binaries cleanly in one command

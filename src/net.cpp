@@ -1114,14 +1114,22 @@ void ThreadMapPort2(void* parg)
 #else
     /* miniupnpc 1.6 and later */
     int error = 0;
+    #if defined(MINIUPNPC_API_VERSION) && MINIUPNPC_API_VERSION >= 14
     devlist = upnpDiscover(2000, multicastif, minissdpdpath, 0, 0, 2, &error);
+#else
+    devlist = upnpDiscover(2000, multicastif, minissdpdpath, 0, 0, &error);
+#endif
 #endif
 
     struct UPNPUrls urls;
     struct IGDdatas data;
     int r;
 
+    #if defined(MINIUPNPC_API_VERSION) && MINIUPNPC_API_VERSION >= 17
+    char wanaddr[64] = ""; r = UPNP_GetValidIGD(devlist, &urls, &data, lanaddr, sizeof(lanaddr), wanaddr, sizeof(wanaddr));
+#else
     r = UPNP_GetValidIGD(devlist, &urls, &data, lanaddr, sizeof(lanaddr));
+#endif
     if (r == 1)
     {
         if (fDiscover) {
