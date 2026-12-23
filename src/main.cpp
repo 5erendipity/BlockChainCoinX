@@ -1,4 +1,4 @@
-// Copyright (c) 2009-2010 Satoshi Nakamoto
+﻿// Copyright (c) 2009-2010 Satoshi Nakamoto
 // Copyright (c) 2009-2012 The Bitcoin developers
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
@@ -13,7 +13,6 @@
 #include "ui_interface.h"
 #include "kernel.h"
 #include "zerocoin/Zerocoin.h"
-#include "smessage.h"
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
@@ -1012,7 +1011,7 @@ int64_t GetProofOfWorkReward(int64_t nFees)
     
             else if(nBestHeight > 91119)
             {
-            nSubsidy = 0.0111 * COIN; // 6
+            nSubsidy = 1110000LL; // 0.0111 XCCX (exact integer, matches 0.0111 * COIN)
             }
 
     if (fDebug && GetBoolArg("-printcreation"))
@@ -1144,6 +1143,8 @@ static unsigned int GetNextTargetRequiredV2(const CBlockIndex* pindexLast, bool 
 
 unsigned int GetNextTargetRequired(const CBlockIndex* pindexLast, bool fProofOfStake)
 {
+    if (pindexLast == NULL)
+        return GetNextTargetRequiredV1(pindexLast, fProofOfStake);
     if (pindexLast->nHeight < 10000)
         return GetNextTargetRequiredV1(pindexLast, fProofOfStake);
     else
@@ -2131,9 +2132,7 @@ bool CBlock::AcceptBlock()
     CBlockIndex* pindexPrev = (*mi).second;
     int nHeight = pindexPrev->nHeight+1;
     
-       // [FreedoM] 
-    /* if (IsProofOfWork() && nHeight > LAST_POW_BLOCK)
-        return DoS(100, error("AcceptBlock() : reject proof-of-work at height %d", nHeight));*/
+    // Hybrid PoW+PoS: Proof-of-Work intentionally remains enabled past height 28,000.
 
     // Check proof-of-work or proof-of-stake
     if (nBits != GetNextTargetRequired(pindexPrev, IsProofOfStake()))
