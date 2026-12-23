@@ -188,6 +188,15 @@ public:
     bool AddTxIndex(const CTransaction& tx, const CDiskTxPos& pos, int nHeight);
     bool EraseTxIndex(const CTransaction& tx);
     bool ContainsTx(uint256 hash);
+    bool ReadUTXO(const COutPoint& outpoint, CUTXOEntry& entry);
+    bool WriteUTXO(const COutPoint& outpoint, const CUTXOEntry& entry);
+    bool EraseUTXO(const COutPoint& outpoint);
+    bool ExistsUTXO(const COutPoint& outpoint);
+    bool WriteBlockUndo(const uint256& hashBlock, const CBlockUndo& vUndo);
+    bool ReadBlockUndo(const uint256& hashBlock, CBlockUndo& vUndo);
+    bool EraseBlockUndo(const uint256& hashBlock);
+    bool ReadUTXOVersion(int& nUTXOVersion);
+    bool WriteUTXOVersion(int nUTXOVersion);
     bool ReadDiskTx(uint256 hash, CTransaction& tx, CTxIndex& txindex);
     bool ReadDiskTx(uint256 hash, CTransaction& tx);
     bool ReadDiskTx(COutPoint outpoint, CTransaction& tx, CTxIndex& txindex);

@@ -430,6 +430,70 @@ enum GetMinFee_mode
     GMF_SEND,
 };
 
+/** PoS-safe unspent transaction output entry for the UTXO chainstate.
+ * Stores all metadata needed by ConnectInputs(), GetCoinAge(), and
+ * CheckStakeKernelHash() without reading historical blk000*.dat files.
+ */
+class CUTXOEntry
+{
+public:
+    enum
+    {
+        FLAG_COINBASE  = 1,
+        FLAG_COINSTAKE = 2,
+    };
+
+    CTxOut txout;
+    unsigned int nTxTime;
+    unsigned int nTimeBlock;
+    unsigned int nTxOffset;
+    uint256 hashBlock;
+    int nHeight;
+    unsigned char nFlags;
+
+    CUTXOEntry()
+    {
+        SetNull();
+    }
+
+    CUTXOEntry(const CTxOut& txoutIn, unsigned int nTxTimeIn, unsigned int nTimeBlockIn,
+               unsigned int nTxOffsetIn, const uint256& hashBlockIn, int nHeightIn,
+               bool fCoinBaseIn, bool fCoinStakeIn)
+        : txout(txoutIn), nTxTime(nTxTimeIn), nTimeBlock(nTimeBlockIn),
+          nTxOffset(nTxOffsetIn), hashBlock(hashBlockIn), nHeight(nHeightIn),
+          nFlags((fCoinBaseIn ? FLAG_COINBASE : 0) | (fCoinStakeIn ? FLAG_COINSTAKE : 0))
+    {
+    }
+
+    IMPLEMENT_SERIALIZE
+    (
+        READWRITE(txout);
+        READWRITE(nTxTime);
+        READWRITE(nTimeBlock);
+        READWRITE(nTxOffset);
+        READWRITE(hashBlock);
+        READWRITE(nHeight);
+        READWRITE(nFlags);
+    )
+
+    void SetNull()
+    {
+        txout.SetNull();
+        nTxTime = 0;
+        nTimeBlock = 0;
+        nTxOffset = 0;
+        hashBlock = 0;
+        nHeight = -1;
+        nFlags = 0;
+    }
+
+    bool IsNull() const { return txout.IsNull(); }
+    bool IsCoinBase() const { return (nFlags & FLAG_COINBASE) != 0; }
+    bool IsCoinStake() const { return (nFlags & FLAG_COINSTAKE) != 0; }
+};
+
+typedef std::vector<std::pair<COutPoint, CUTXOEntry> > CBlockUndo;
+
 typedef std::map<uint256, std::pair<CTxIndex, CTransaction> > MapPrevTx;
 
 /** The basic transaction that is broadcasted on the network and contained in

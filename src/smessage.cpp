@@ -2025,24 +2025,55 @@ static bool ScanBlock(CBlock& block, CTxDB& txdb, SecMsgDB& addrpkdb,
                     };
                     
                     prevoutHash = tx.vin[i].prevout.hash;
-                    CTransaction txOfPrevOutput;
-                    if (!txdb.ReadDiskTx(prevoutHash, txOfPrevOutput))
-                    {
-                        printf("Could not get transaction for hash: %s.\n", prevoutHash.ToString().c_str());
-                        continue;
-                    };
-                    
                     unsigned int nOut = tx.vin[i].prevout.n;
-                    if (nOut >= txOfPrevOutput.vout.size())
+                    CTxOut txPrevOut;
+                    bool fFoundPrevOut = false;
+
+                    // 1. Prefer UTXO chainstate (SecureMsgScanBlock runs before ConnectBlock,
+                    //    so spent prevouts from prior blocks are still live in the UTXO store).
+                    CUTXOEntry utxoPrev;
+                    if (txdb.ReadUTXO(tx.vin[i].prevout, utxoPrev))
                     {
-                        printf("Output %u, not in transaction: %s.\n", nOut, prevoutHash.ToString().c_str());
-                        continue;
-                    };
-                    
-                    CTxOut *txOut = &txOfPrevOutput.vout[nOut];
-                    
+                        txPrevOut = utxoPrev.txout;
+                        fFoundPrevOut = true;
+                    }
+
+                    // 2. Check intra-block transactions (spends created earlier in this same block)
+                    if (!fFoundPrevOut)
+                    {
+                        BOOST_FOREACH(const CTransaction& txCandidate, block.vtx)
+                        {
+                            if (txCandidate.GetHash() == prevoutHash)
+                            {
+                                if (nOut < txCandidate.vout.size())
+                                {
+                                    txPrevOut = txCandidate.vout[nOut];
+                                    fFoundPrevOut = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    // 3. Fallback to legacy txindex + blk000*.dat (e.g. archival ScanChainForPublicKeys)
+                    if (!fFoundPrevOut)
+                    {
+                        CTransaction txOfPrevOutput;
+                        if (!txdb.ReadDiskTx(prevoutHash, txOfPrevOutput))
+                        {
+                            printf("Could not get transaction for hash: %s.\n", prevoutHash.ToString().c_str());
+                            continue;
+                        }
+                        if (nOut >= txOfPrevOutput.vout.size())
+                        {
+                            printf("Output %u, not in transaction: %s.\n", nOut, prevoutHash.ToString().c_str());
+                            continue;
+                        }
+                        txPrevOut = txOfPrevOutput.vout[nOut];
+                    }
+
                     CTxDestination addressRet;
-                    if (!ExtractDestination(txOut->scriptPubKey, addressRet))
+                    if (!ExtractDestination(txPrevOut.scriptPubKey, addressRet))
                     {
                         printf("ExtractDestination failed: %s.\n", prevoutHash.ToString().c_str());
                         break;

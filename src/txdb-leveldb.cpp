@@ -116,6 +116,7 @@ CTxDB::CTxDB(const char* pszMode)
         bool fTmp = fReadOnly;
         fReadOnly = false;
         WriteVersion(DATABASE_VERSION);
+        WriteUTXOVersion(1);
         fReadOnly = fTmp;
     }
 
@@ -227,6 +228,54 @@ bool CTxDB::EraseTxIndex(const CTransaction& tx)
 bool CTxDB::ContainsTx(uint256 hash)
 {
     return Exists(make_pair(string("tx"), hash));
+}
+
+bool CTxDB::ReadUTXO(const COutPoint& outpoint, CUTXOEntry& entry)
+{
+    entry.SetNull();
+    return Read(make_pair(string("u"), outpoint), entry);
+}
+
+bool CTxDB::WriteUTXO(const COutPoint& outpoint, const CUTXOEntry& entry)
+{
+    return Write(make_pair(string("u"), outpoint), entry);
+}
+
+bool CTxDB::EraseUTXO(const COutPoint& outpoint)
+{
+    return Erase(make_pair(string("u"), outpoint));
+}
+
+bool CTxDB::ExistsUTXO(const COutPoint& outpoint)
+{
+    return Exists(make_pair(string("u"), outpoint));
+}
+
+bool CTxDB::WriteBlockUndo(const uint256& hashBlock, const CBlockUndo& vUndo)
+{
+    return Write(make_pair(string("d"), hashBlock), vUndo);
+}
+
+bool CTxDB::ReadBlockUndo(const uint256& hashBlock, CBlockUndo& vUndo)
+{
+    vUndo.clear();
+    return Read(make_pair(string("d"), hashBlock), vUndo);
+}
+
+bool CTxDB::EraseBlockUndo(const uint256& hashBlock)
+{
+    return Erase(make_pair(string("d"), hashBlock));
+}
+
+bool CTxDB::ReadUTXOVersion(int& nUTXOVersion)
+{
+    nUTXOVersion = 0;
+    return Read(string("utxoVersion"), nUTXOVersion);
+}
+
+bool CTxDB::WriteUTXOVersion(int nUTXOVersion)
+{
+    return Write(string("utxoVersion"), nUTXOVersion);
 }
 
 bool CTxDB::ReadDiskTx(uint256 hash, CTransaction& tx, CTxIndex& txindex)
@@ -427,6 +476,11 @@ bool CTxDB::LoadBlockIndex()
     printf("LoadBlockIndex(): hashBestChain=%s  height=%d  trust=%s  date=%s\n",
       hashBestChain.ToString().substr(0,20).c_str(), nBestHeight, CBigNum(nBestChainTrust).ToString().c_str(),
       DateTimeStrFormat("%x %H:%M:%S", pindexBest->GetBlockTime()).c_str());
+
+    // light-wallet phase 1: warn if loading a pre-UTXO database without wiping blk*.dat
+    int nUTXOVersion = 0;
+    if (!ReadUTXOVersion(nUTXOVersion) || nUTXOVersion < 1)
+        printf("WARNING: LoadBlockIndex(): UTXO chainstate not initialized (utxoVersion=%d). Sync into a fresh datadir to populate UTXO/undo records for pruning.\n", nUTXOVersion);
 
     // NovaCoin: load hashSyncCheckpoint
     if (!ReadSyncCheckpoint(Checkpoints::hashSyncCheckpoint))

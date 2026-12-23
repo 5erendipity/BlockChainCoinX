@@ -1482,6 +1482,34 @@ bool CBlock::DisconnectBlock(CTxDB& txdb, CBlockIndex* pindex)
         if (!vtx[i].DisconnectInputs(txdb))
             return false;
 
+    // light-wallet phase 1: revert UTXO chainstate atomically using block undo records.
+    // Erase all outputs created by this block first, then restore spent prior-block entries.
+    int nUTXOVersion = 0;
+    if (txdb.ReadUTXOVersion(nUTXOVersion) && nUTXOVersion >= 1)
+    {
+        for (int i = vtx.size()-1; i >= 0; i--)
+        {
+            const CTransaction& tx = vtx[i];
+            uint256 hashTx = tx.GetHash();
+            for (unsigned int n = 0; n < tx.vout.size(); n++)
+            {
+                if (!tx.vout[n].IsEmpty())
+                    txdb.EraseUTXO(COutPoint(hashTx, n));
+            }
+        }
+
+        CBlockUndo vUndo;
+        if (!txdb.ReadBlockUndo(pindex->GetBlockHash(), vUndo))
+            return error("DisconnectBlock() : ReadBlockUndo failed for %s", pindex->GetBlockHash().ToString().substr(0,20).c_str());
+
+        BOOST_FOREACH(const PAIRTYPE(COutPoint, CUTXOEntry)& item, vUndo)
+        {
+            if (!txdb.WriteUTXO(item.first, item.second))
+                return error("DisconnectBlock() : WriteUTXO restore failed");
+        }
+        txdb.EraseBlockUndo(pindex->GetBlockHash());
+    }
+
     // Update block index on disk without changing it in memory.
     // The memory index structure will be changed after the db commits.
     if (pindex->pprev)
@@ -1515,6 +1543,11 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
         nTxPos = pindex->nBlockPos + ::GetSerializeSize(CBlock(), SER_DISK, CLIENT_VERSION) - (2 * GetSizeOfCompactSize(0)) + GetSizeOfCompactSize(vtx.size());
 
     map<uint256, CTxIndex> mapQueuedChanges;
+    map<COutPoint, CUTXOEntry> mapAddedUTXO;
+    set<COutPoint> setErasedUTXO;
+    CBlockUndo vUndo;
+    uint256 hashThisBlock = pindex->GetBlockHash();
+    unsigned int nThisBlockTime = (unsigned int)GetBlockTime();
     int64_t nFees = 0;
     int64_t nValueIn = 0;
     int64_t nValueOut = 0;
@@ -1548,6 +1581,7 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
             return DoS(100, error("ConnectBlock() : too many sigops"));
 
         CDiskTxPos posThisTx(pindex->nFile, pindex->nBlockPos, nTxPos);
+        unsigned int nTxOffset = posThisTx.nTxPos - posThisTx.nBlockPos;
         if (!fJustCheck)
             nTxPos += ::GetSerializeSize(tx, SER_DISK, CLIENT_VERSION);
 
@@ -1578,6 +1612,42 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
 
             if (!tx.ConnectInputs(txdb, mapInputs, mapQueuedChanges, posThisTx, pindex, true, false))
                 return false;
+
+            // Track spent outpoints for UTXO chainstate + reorg undo data
+            if (!fJustCheck)
+            {
+                BOOST_FOREACH(const CTxIn& txin, tx.vin)
+                {
+                    map<COutPoint, CUTXOEntry>::iterator itAdded = mapAddedUTXO.find(txin.prevout);
+                    if (itAdded != mapAddedUTXO.end())
+                    {
+                        // Intra-block spend: remove from pending adds; no prior-block undo needed
+                        mapAddedUTXO.erase(itAdded);
+                    }
+                    else
+                    {
+                        CUTXOEntry spentEntry;
+                        if (txdb.ReadUTXO(txin.prevout, spentEntry))
+                            vUndo.push_back(make_pair(txin.prevout, spentEntry));
+                        setErasedUTXO.insert(txin.prevout);
+                    }
+                }
+            }
+        }
+
+        if (!fJustCheck)
+        {
+            bool fCB = tx.IsCoinBase();
+            bool fCS = tx.IsCoinStake();
+            for (unsigned int n = 0; n < tx.vout.size(); n++)
+            {
+                if (!tx.vout[n].IsEmpty())
+                {
+                    mapAddedUTXO[COutPoint(hashTx, n)] = CUTXOEntry(
+                        tx.vout[n], tx.nTime, nThisBlockTime, nTxOffset,
+                        hashThisBlock, pindex->nHeight, fCB, fCS);
+                }
+            }
         }
 
         mapQueuedChanges[hashTx] = CTxIndex(posThisTx, tx.vout.size());
@@ -1620,6 +1690,20 @@ bool CBlock::ConnectBlock(CTxDB& txdb, CBlockIndex* pindex, bool fJustCheck)
         if (!txdb.UpdateTxIndex((*mi).first, (*mi).second))
             return error("ConnectBlock() : UpdateTxIndex failed");
     }
+
+    // light-wallet phase 1: commit UTXO additions, erasures, and block undo atomically
+    BOOST_FOREACH(const COutPoint& outpoint, setErasedUTXO)
+    {
+        if (!txdb.EraseUTXO(outpoint))
+            return error("ConnectBlock() : EraseUTXO failed");
+    }
+    for (map<COutPoint, CUTXOEntry>::iterator mi = mapAddedUTXO.begin(); mi != mapAddedUTXO.end(); ++mi)
+    {
+        if (!txdb.WriteUTXO((*mi).first, (*mi).second))
+            return error("ConnectBlock() : WriteUTXO failed");
+    }
+    if (!txdb.WriteBlockUndo(hashThisBlock, vUndo))
+        return error("ConnectBlock() : WriteBlockUndo failed");
 
     // Update block index on disk without changing it in memory.
     // The memory index structure will be changed after the db commits.
@@ -1900,7 +1984,24 @@ bool CTransaction::GetCoinAge(CTxDB& txdb, uint64_t& nCoinAge) const
 
     BOOST_FOREACH(const CTxIn& txin, vin)
     {
-        // First try finding the previous transaction in database
+        // Prefer UTXO chainstate (no blk000*.dat seeks)
+        CUTXOEntry utxo;
+        if (txdb.ReadUTXO(txin.prevout, utxo))
+        {
+            if (nTime < utxo.nTxTime)
+                return false;  // Transaction timestamp violation
+            if (utxo.nTimeBlock + nStakeMinAge > nTime)
+                continue; // only count coins meeting min age requirement
+
+            int64_t nValueIn = utxo.txout.nValue;
+            bnCentSecond += CBigNum(nValueIn) * (nTime - utxo.nTxTime) / CENT;
+
+            if (fDebug && GetBoolArg("-printcoinage"))
+                printf("coin age (utxo) nValueIn=%"PRId64" nTimeDiff=%d bnCentSecond=%s\n", nValueIn, nTime - utxo.nTxTime, bnCentSecond.ToString().c_str());
+            continue;
+        }
+
+        // Fallback: legacy txindex + blk000*.dat lookup
         CTransaction txPrev;
         CTxIndex txindex;
         if (!txPrev.ReadFromDisk(txdb, txin.prevout, txindex))
