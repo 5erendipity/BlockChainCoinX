@@ -81,7 +81,7 @@ BitcoinGUI::BitcoinGUI(QWidget *parent):
     nWeight(0)
 {
     resize(1190, 645);
-    setWindowTitle(tr("blockchaincoinx") + " - " + tr("Wallet"));
+    setWindowTitle(tr("blockchaincoinx-qt-lite"));
     qApp->setStyleSheet("QMainWindow { border-image: url(:/images/bkg) 0 0 0 0 stretch stretch; border: none; font-family: 'Open Sans,sans-serif'; } QStackedWidget { background: transparent; }");
 #ifndef Q_OS_MAC
     qApp->setWindowIcon(QIcon(":icons/bitcoin"));
@@ -378,7 +378,7 @@ void BitcoinGUI::setClientModel(ClientModel *clientModel)
 #endif
             if(trayIcon)
             {
-                trayIcon->setToolTip(tr("blockchaincoinx client") + QString(" ") + tr("[testnet]"));
+                trayIcon->setToolTip(tr("blockchaincoinx-qt-lite") + QString(" ") + tr("[testnet]"));
                 trayIcon->setIcon(QIcon(":/icons/toolbar_testnet"));
                 toggleHideAction->setIcon(QIcon(":/icons/toolbar_testnet"));
             }
@@ -438,7 +438,7 @@ void BitcoinGUI::createTrayIcon()
     trayIcon = new QSystemTrayIcon(this);
     trayIconMenu = new QMenu(this);
     trayIcon->setContextMenu(trayIconMenu);
-    trayIcon->setToolTip(tr("blockchaincoinx client"));
+    trayIcon->setToolTip(tr("blockchaincoinx-qt-lite"));
     trayIcon->setIcon(QIcon(":/icons/toolbar"));
     connect(trayIcon, SIGNAL(activated(QSystemTrayIcon::ActivationReason)),
             this, SLOT(trayIconActivated(QSystemTrayIcon::ActivationReason)));

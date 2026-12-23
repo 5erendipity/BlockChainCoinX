@@ -286,6 +286,10 @@ std::string HelpMessage()
         "  -staking               " + _("Stake your coins to support network and gain reward (default: 0)") + "\n" +
         "  -txindex               " + _("Maintain a full transaction index, used by getrawtransaction (default: 0 with -prune, 1 with -prune=0)") + "\n" +
         "  -prune=<n>             " + _("Reduce storage by deleting old blk000*.dat files, keeping <n> MB tail (default: 48, 0=off, min=48)") + "\n" +
+#ifdef QT_GUI
+        "  -nobootstrap           " + _("Disable automatic first-launch pruned snapshot download (default: 0)") + "\n" +
+        "  -bootstrapurl=<url>    " + _("Override pruned snapshot archive URL for first-launch bootstrap") + "\n" +
+#endif
         "  -synctime              " + _("Sync time with other nodes. Disable if time on your system is precise e.g. syncing with NTP (default: 1)") + "\n" +
         "  -cppolicy              " + _("Sync checkpoints policy (default: strict)") + "\n" +
         "  -banscore=<n>          " + _("Threshold for disconnecting misbehaving peers (default: 100)") + "\n" +

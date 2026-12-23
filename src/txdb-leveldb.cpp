@@ -478,6 +478,17 @@ bool CTxDB::LoadBlockIndex()
       hashBestChain.ToString().substr(0,20).c_str(), nBestHeight, CBigNum(nBestChainTrust).ToString().c_str(),
       DateTimeStrFormat("%x %H:%M:%S", pindexBest->GetBlockTime()).c_str());
 
+    // light-wallet phase 3: verify loaded/bootstrapped chain descends from latest hardened checkpoint
+    if (!fTestNet && nBestHeight >= Checkpoints::GetTotalBlocksEstimate())
+    {
+        int nCpHeight = Checkpoints::GetTotalBlocksEstimate();
+        const CBlockIndex* pindexCp = pindexBest;
+        while (pindexCp && pindexCp->nHeight > nCpHeight)
+            pindexCp = pindexCp->pprev;
+        if (!pindexCp || pindexCp->nHeight != nCpHeight || !Checkpoints::CheckHardened(nCpHeight, pindexCp->GetBlockHash()))
+            return error("CTxDB::LoadBlockIndex() : best chain at height %d failed hardened checkpoint %d", nBestHeight, nCpHeight);
+    }
+
     // light-wallet phase 1: warn if loading a pre-UTXO database without wiping blk*.dat
     int nUTXOVersion = 0;
     if (!ReadUTXOVersion(nUTXOVersion) || nUTXOVersion < 1)

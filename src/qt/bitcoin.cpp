@@ -12,6 +12,7 @@
 #include "init.h"
 #include "ui_interface.h"
 #include "qtipcserver.h"
+#include "bootstrapdownloader.h"
 
 #include <QApplication>
 #include <QMessageBox>
@@ -198,6 +199,10 @@ int main(int argc, char *argv[])
         help.showOrPrint();
         return 1;
     }
+
+    // light-wallet phase 3: on first launch with no txleveldb, fetch verified pruned snapshot
+    // (falls back seamlessly to P2P sync if server is unavailable or user skips)
+    MaybeRunBootstrap(0);
 
     QSplashScreen splash(QPixmap(":/images/splash"), 0);
     if (GetBoolArg("-splash", true) && !GetBoolArg("-min"))
