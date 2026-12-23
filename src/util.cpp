@@ -985,13 +985,13 @@ void PrintExceptionContinue(std::exception* pex, const char* pszThread)
 boost::filesystem::path GetDefaultDataDir()
 {
     namespace fs = boost::filesystem;
-    // Windows < Vista: C:\Documents and Settings\Username\Application Data\blockchaincoinx
-    // Windows >= Vista: C:\Users\Username\AppData\Roaming\blockchaincoinx
-    // Mac: ~/Library/Application Support/blockchaincoinx
-    // Unix: ~/.blockchaincoinx
+    // Windows < Vista: C:\Documents and Settings\Username\Application Data\blockchaincoinx-qt-lite
+    // Windows >= Vista: C:\Users\Username\AppData\Roaming\blockchaincoinx-qt-lite
+    // Mac: ~/Library/Application Support/blockchaincoinx-qt-lite
+    // Unix: ~/.blockchaincoinx-qt-lite
 #ifdef WIN32
     // Windows
-    return GetSpecialFolderPath(CSIDL_APPDATA) / "blockchaincoinx";
+    return GetSpecialFolderPath(CSIDL_APPDATA) / "blockchaincoinx-qt-lite";
 #else
     fs::path pathRet;
     char* pszHome = getenv("HOME");
@@ -1003,10 +1003,10 @@ boost::filesystem::path GetDefaultDataDir()
     // Mac
     pathRet /= "Library/Application Support";
     fs::create_directory(pathRet);
-    return pathRet / "blockchaincoinx";
+    return pathRet / "blockchaincoinx-qt-lite";
 #else
     // Unix
-    return pathRet / ".blockchaincoinx";
+    return pathRet / ".blockchaincoinx-qt-lite";
 #endif
 #endif
 }

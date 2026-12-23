@@ -280,12 +280,12 @@ std::string HelpMessage()
         "  -onlynet=<net>         " + _("Only connect to nodes in network <net> (IPv4, IPv6 or Tor)") + "\n" +
         "  -discover              " + _("Discover own IP address (default: 1 when listening and no -externalip)") + "\n" +
         "  -irc                   " + _("Find peers using internet relay chat (default: 0)") + "\n" +
-        "  -listen                " + _("Accept connections from outside (default: 1 if no -proxy or -connect)") + "\n" +
+        "  -listen                " + _("Accept connections from outside (default: 0 on light-wallet; use -listen=1 to enable)") + "\n" +
         "  -bind=<addr>           " + _("Bind to given address. Use [host]:port notation for IPv6") + "\n" +
         "  -dnsseed               " + _("Find peers using DNS lookup (default: 1)") + "\n" +
         "  -staking               " + _("Stake your coins to support network and gain reward (default: 0)") + "\n" +
-        "  -txindex               " + _("Maintain a full transaction index, used by getrawtransaction (default: 1, or 0 with -prune)") + "\n" +
-        "  -prune=<n>             " + _("Reduce storage by deleting old blk000*.dat files, keeping <n> MB tail (0=off, min=48)") + "\n" +
+        "  -txindex               " + _("Maintain a full transaction index, used by getrawtransaction (default: 0 with -prune, 1 with -prune=0)") + "\n" +
+        "  -prune=<n>             " + _("Reduce storage by deleting old blk000*.dat files, keeping <n> MB tail (default: 48, 0=off, min=48)") + "\n" +
         "  -synctime              " + _("Sync time with other nodes. Disable if time on your system is precise e.g. syncing with NTP (default: 1)") + "\n" +
         "  -cppolicy              " + _("Sync checkpoints policy (default: strict)") + "\n" +
         "  -banscore=<n>          " + _("Threshold for disconnecting misbehaving peers (default: 100)") + "\n" +
@@ -419,7 +419,7 @@ bool AppInit2()
     nMinerSleep = GetArg("-minersleep", 500);
 
     // light-wallet phase 2: pruning & optional transaction index
-    int64_t nPruneArg = GetArg("-prune", 0);
+    int64_t nPruneArg = GetArg("-prune", 48);
     if (nPruneArg < 0)
         return InitError(_("Prune cannot be configured with a negative value."));
     if (nPruneArg > 0)
@@ -477,7 +477,7 @@ bool AppInit2()
         SoftSetBoolArg("-listen", false);
     }
 
-    if (!GetBoolArg("-listen", true)) {
+    if (!GetBoolArg("-listen", false)) {
         // do not map ports or try to retrieve public IP when not listening (pointless)
         SoftSetBoolArg("-upnp", false);
         SoftSetBoolArg("-discover", false);
@@ -691,7 +691,7 @@ bool AppInit2()
     }
 
     // see Step 2: parameter interactions for more information about these
-    fNoListen = !GetBoolArg("-listen", true);
+    fNoListen = !GetBoolArg("-listen", false);
     fDiscover = GetBoolArg("-discover", true);
     fNameLookup = GetBoolArg("-dns", true);
 #ifdef USE_UPNP

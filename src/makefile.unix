@@ -170,22 +170,27 @@ obj/txdb-leveldb.o: leveldb/libleveldb.a
 -include obj/*.P
 
 obj/build.h: FORCE
+	@mkdir -p $(dir $@)
 	/bin/sh ../share/genbuild.sh obj/build.h
 version.cpp: obj/build.h
 DEFS += -DHAVE_BUILD_INFO
 
 # Compile assembly files for scrypt
 obj/scrypt-x86.o: scrypt-x86.S
+	@mkdir -p $(dir $@)
 	$(CXX) -c $(xCXXFLAGS) -MMD -o $@ $<
 
 obj/scrypt-x86_64.o: scrypt-x86_64.S
+	@mkdir -p $(dir $@)
 	$(CXX) -c $(xCXXFLAGS) -MMD -o $@ $<
 
 obj/scrypt-arm.o: scrypt-arm.S
+	@mkdir -p $(dir $@)
 	$(CXX) -c $(xCXXFLAGS) -MMD -o $@ $<
 
 # Compile C++ files
 obj/%.o: %.cpp
+	@mkdir -p $(dir $@)
 	$(CXX) -c $(xCXXFLAGS) -MMD -MF $(@:%.o=%.d) -o $@ $<
 	@cp $(@:%.o=%.d) $(@:%.o=%.P); \
 	  sed -e 's/#.*//' -e 's/^[^:]*: *//' -e 's/ *\\$$//' \
@@ -194,6 +199,7 @@ obj/%.o: %.cpp
 
 # Compile Zerocoin C++ files
 obj/zerocoin/%.o: zerocoin/%.cpp
+	@mkdir -p $(dir $@)
 	$(CXX) -c $(xCXXFLAGS) -MMD -MF $(@:%.o=%.d) -o $@ $<
 	@cp $(@:%.o=%.d) $(@:%.o=%.P); \
 	  sed -e 's/#.*//' -e 's/^[^:]*: *//' -e 's/ *\\$$//' \

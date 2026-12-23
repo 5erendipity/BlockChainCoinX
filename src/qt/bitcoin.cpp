@@ -148,9 +148,9 @@ int main(int argc, char *argv[])
     app.setOrganizationName("blockchaincoinx");
     //XXX app.setOrganizationDomain("");
     if(GetBoolArg("-testnet")) // Separate UI settings for testnet
-        app.setApplicationName("blockchaincoinx-Qt-testnet");
+        app.setApplicationName("blockchaincoinx-qt-lite-testnet");
     else
-        app.setApplicationName("blockchaincoinx-Qt");
+        app.setApplicationName("blockchaincoinx-qt-lite");
 
     // ... then GUI settings:
     OptionsModel optionsModel;
