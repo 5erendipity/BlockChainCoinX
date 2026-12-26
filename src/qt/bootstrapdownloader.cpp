@@ -891,9 +891,11 @@ static bool HttpFetch(const std::string &startUrl,
                             sink.nLastReportedPermille = permille;
                             double mbDone = static_cast<double>(sink.nWritten) / (1024.0 * 1024.0);
                             double mbTot  = static_cast<double>(contentLength) / (1024.0 * 1024.0);
+                            int pct = permille / 10;
                             worker->notifyValue(permille);
                             worker->notifyStatus(
-                                QString("Downloading pruned blockchain snapshot... %1 / %2 MB")
+                                QString("Downloading pruned blockchain snapshot... %1% (%2 / %3 MB)")
+                                    .arg(pct)
                                     .arg(mbDone, 0, 'f', 1)
                                     .arg(mbTot, 0, 'f', 1));
                         }
@@ -1170,9 +1172,14 @@ static bool NormalizeAndValidateTarPath(const std::string &rawPath,
 static bool ExtractPrunedTarGz(const boost::filesystem::path &archivePath,
                                const boost::filesystem::path &stagingDir,
                                std::vector<std::string> &extractedBlockFiles,
-                               const BootstrapWorker *worker,
+                               BootstrapWorker *worker,
                                std::string &errOut)
 {
+    boost::system::error_code szEc;
+    uint64_t archiveBytes = boost::filesystem::file_size(archivePath, szEc);
+    if (szEc)
+        archiveBytes = 0;
+
     gzFile gz = gzopen(archivePath.string().c_str(), "rb");
     if (!gz)
     {
@@ -1180,9 +1187,16 @@ static bool ExtractPrunedTarGz(const boost::filesystem::path &archivePath,
         return false;
     }
 
+    if (worker && archiveBytes > 0)
+    {
+        worker->notifyRange(0, 100);
+        worker->notifyValue(0);
+    }
+
     boost::filesystem::create_directories(stagingDir / "txleveldb");
 
     uint64_t totalExtracted = 0;
+    int lastExtractPct = -1;
     int zeroBlocks = 0;
     unsigned char hdr[512];
     std::vector<char> copyBuf(32768);
@@ -1345,6 +1359,23 @@ static bool ExtractPrunedTarGz(const boost::filesystem::path &archivePath,
             }
             left -= step;
             totalExtracted += step;
+
+            if (worker && archiveBytes > 0)
+            {
+                z_off_t off = gzoffset(gz);
+                if (off > 0)
+                {
+                    int pct = static_cast<int>((static_cast<uint64_t>(off) * 100ULL) / archiveBytes);
+                    if (pct > 100) pct = 100;
+                    if (pct != lastExtractPct)
+                    {
+                        lastExtractPct = pct;
+                        worker->notifyValue(pct);
+                        worker->notifyStatus(
+                            QString("Extracting pruned blockchain snapshot... %1%").arg(pct));
+                    }
+                }
+            }
         }
         std::fclose(out);
 

@@ -20,7 +20,10 @@
 #include <QLocale>
 #include <QTranslator>
 #include <QSplashScreen>
+#include <QPainter>
+#include <QPen>
 #include <QLibraryInfo>
+#include <algorithm>
 
 #if defined(BITCOIN_NEED_QT_PLUGINS) && !defined(_BITCOIN_QT_PLUGINS_INCLUDED)
 #define _BITCOIN_QT_PLUGINS_INCLUDED
@@ -33,9 +36,72 @@ Q_IMPORT_PLUGIN(qkrcodecs)
 Q_IMPORT_PLUGIN(qtaccessiblewidgets)
 #endif
 
+class ProgressSplashScreen : public QSplashScreen
+{
+public:
+    explicit ProgressSplashScreen(const QPixmap &pixmap, Qt::WindowFlags f = Qt::WindowFlags())
+        : QSplashScreen(pixmap, f), nProgress(0) {}
+
+    void setProgress(int pct)
+    {
+        nProgress = std::min(100, std::max(0, pct));
+        repaint();
+    }
+
+    void setStatusMessage(const QString &msg)
+    {
+        strMessage = msg;
+        repaint();
+    }
+
+protected:
+    void drawContents(QPainter *painter)
+    {
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing, true);
+
+        const int margin = 24;
+        const int barHeight = 8;
+        const int barWidth = width() - margin * 2;
+        const int barY = height() - 16;
+
+        if (!strMessage.isEmpty())
+        {
+            QRect textRect(margin, barY - 22, barWidth, 18);
+            painter->setPen(QColor(0, 0, 0, 190));
+            painter->drawText(textRect.translated(1, 1), Qt::AlignCenter, strMessage);
+            painter->setPen(QColor(232, 186, 63));
+            painter->drawText(textRect, Qt::AlignCenter, strMessage);
+        }
+
+        QRectF trackRect(margin, barY, barWidth, barHeight);
+        painter->setPen(QPen(QColor(232, 186, 63, 150), 1.0));
+        painter->setBrush(QColor(0, 0, 0, 170));
+        painter->drawRoundedRect(trackRect, 4.0, 4.0);
+
+        if (nProgress > 0 && barWidth > 2)
+        {
+            double frac = nProgress / 100.0;
+            double fillW = std::max(6.0, (barWidth - 2.0) * frac);
+            if (fillW > barWidth - 2.0)
+                fillW = barWidth - 2.0;
+            QRectF fillRect(margin + 1.0, barY + 1.0, fillW, barHeight - 2.0);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(QColor(232, 186, 63));
+            painter->drawRoundedRect(fillRect, 3.0, 3.0);
+        }
+
+        painter->restore();
+    }
+
+private:
+    int nProgress;
+    QString strMessage;
+};
+
 // Need a global reference for the notifications to find the GUI
 static BitcoinGUI *guiref;
-static QSplashScreen *splashref;
+static ProgressSplashScreen *splashref;
 
 static void ThreadSafeMessageBox(const std::string& message, const std::string& caption, int style)
 {
@@ -85,7 +151,16 @@ static void InitMessage(const std::string &message)
 {
     if(splashref)
     {
-        splashref->showMessage(QString::fromStdString(message), Qt::AlignBottom|Qt::AlignHCenter, QColor(232,186,63));
+        splashref->setStatusMessage(QString::fromStdString(message));
+        QApplication::instance()->processEvents();
+    }
+}
+
+static void InitProgress(int nProgress)
+{
+    if(splashref)
+    {
+        splashref->setProgress(nProgress);
         QApplication::instance()->processEvents();
     }
 }
@@ -188,6 +263,7 @@ int main(int argc, char *argv[])
     uiInterface.ThreadSafeAskFee.connect(ThreadSafeAskFee);
     uiInterface.ThreadSafeHandleURI.connect(ThreadSafeHandleURI);
     uiInterface.InitMessage.connect(InitMessage);
+    uiInterface.InitProgress.connect(InitProgress);
     uiInterface.QueueShutdown.connect(QueueShutdown);
     uiInterface.Translate.connect(Translate);
 
@@ -204,7 +280,7 @@ int main(int argc, char *argv[])
     // (falls back seamlessly to P2P sync if server is unavailable or user skips)
     MaybeRunBootstrap(0);
 
-    QSplashScreen splash(QPixmap(":/images/splash"), 0);
+    ProgressSplashScreen splash(QPixmap(":/images/splash"), Qt::WindowFlags());
     if (GetBoolArg("-splash", true) && !GetBoolArg("-min"))
     {
         splash.show();

@@ -321,6 +321,8 @@ bool CKey::SetPubKey(const CPubKey& vchPubKey)
 
 CPubKey CKey::GetPubKey() const
 {
+    if (!pkey || !EC_KEY_get0_public_key(pkey))
+        return CPubKey();
     int nSize = i2o_ECPublicKey(pkey, NULL);
     if (!nSize)
         throw key_error("CKey::GetPubKey() : i2o_ECPublicKey failed");

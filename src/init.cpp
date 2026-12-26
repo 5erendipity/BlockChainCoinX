@@ -610,6 +610,7 @@ bool AppInit2()
 
     // ********************************************************* Step 5: verify database integrity
 
+    uiInterface.InitProgress(5);
     uiInterface.InitMessage(_("Verifying database integrity..."));
 
     if (!bitdb.Open(GetDataDir()))
@@ -771,6 +772,7 @@ bool AppInit2()
         return false;
     }
 
+    uiInterface.InitProgress(10);
     uiInterface.InitMessage(_("Loading block index..."));
     printf("Loading block index...\n");
     nStart = GetTimeMillis();
@@ -829,6 +831,7 @@ bool AppInit2()
 
     // ********************************************************* Step 8: load wallet
 
+    uiInterface.InitProgress(80);
     uiInterface.InitMessage(_("Loading wallet..."));
     printf("Loading wallet...\n");
     nStart = GetTimeMillis();
@@ -903,6 +906,7 @@ bool AppInit2()
     }
     if (pindexBest != pindexRescan && pindexBest && pindexRescan && pindexBest->nHeight > pindexRescan->nHeight)
     {
+        uiInterface.InitProgress(85);
         uiInterface.InitMessage(_("Rescanning..."));
         printf("Rescanning last %i blocks (from block %i)...\n", pindexBest->nHeight - pindexRescan->nHeight, pindexRescan->nHeight);
         nStart = GetTimeMillis();
@@ -939,6 +943,7 @@ bool AppInit2()
 
     // ********************************************************* Step 10: load peers
 
+    uiInterface.InitProgress(92);
     uiInterface.InitMessage(_("Loading addresses..."));
     printf("Loading addresses...\n");
     nStart = GetTimeMillis();
@@ -969,6 +974,7 @@ bool AppInit2()
     if (!NewThread(StartNode, NULL))
         InitError(_("Error: could not start node"));
 
+    uiInterface.InitProgress(96);
     SecureMsgStart(GetBoolArg("-nosmsg", false), GetBoolArg("-scansmsg", false));
 
     if (fServer)
@@ -976,6 +982,7 @@ bool AppInit2()
 
     // ********************************************************* Step 12: finished
 
+    uiInterface.InitProgress(100);
     uiInterface.InitMessage(_("Done loading"));
     printf("Done loading\n");
 
