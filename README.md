@@ -2,7 +2,7 @@
 
 # BlockChainCoinX Core (`XCCX`) — Full Node & Staking Edition
 
-> **Branch:** `update-xccx-core` (`v1.1.1.1XM`)
+> **Branch:** `xccx-core` (`v1.1.1.1XM`)
 > **Best for:** Production server deployments, full-node Proof-of-Stake (PoS) staking, block production, RPC/API/explorer backends, and ShadowSend encrypted message relay.
 >
 > *Looking for a fast-syncing desktop or CLI wallet for everyday transactions and encrypted messaging?* See the **[`light-wallet` branch](https://github.com/5erendipity/BlockChainCoinX/tree/light-wallet)** (~2–3 minute setup, ~680 MB pruned footprint).
@@ -11,7 +11,7 @@
 
 ## Which Edition Should I Use?
 
-| Feature | **Core (`update-xccx-core`)** *(this branch)* | **Lite Wallet (`light-wallet`)** |
+| Feature | **Core (`xccx-core`)** *(this branch)* | **Lite Wallet (`light-wallet`)** |
 | :--- | :--- | :--- |
 | **Best Application** | Production servers, full-node PoS staking, block production, API/explorer backends, encrypted message relay | Everyday desktop & CLI users, fast sync, smaller disk footprint, fast coin transactions & encrypted messaging |
 | **Blockchain Storage** | Full archival chain (`txindex=1`, ~1.6 GB+) | Pruned UTXO chain (`-prune=48`, ~680 MB) |
