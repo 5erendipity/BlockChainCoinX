@@ -17,6 +17,7 @@
 #include "kernel.h"
 #include "checkpoints.h"
 #include "txdb.h"
+#include "ui_interface.h"
 #include "util.h"
 #include "main.h"
 
@@ -333,6 +334,10 @@ bool CTxDB::LoadBlockIndex()
     ssStartKey << make_pair(string("blockindex"), uint256(0));
     iterator->Seek(ssStartKey.str());
     // Now read each entry.
+    size_t nLoaded = 0;
+    int nEstTotal = Checkpoints::GetTotalBlocksEstimate();
+    if (nEstTotal < 1)
+        nEstTotal = 1;
     while (iterator->Valid())
     {
         // Unpack keys and values.
@@ -383,6 +388,18 @@ bool CTxDB::LoadBlockIndex()
         if (pindexNew->IsProofOfStake())
             setStakeSeen.insert(make_pair(pindexNew->prevoutStake, pindexNew->nStakeTime));
 
+        ++nLoaded;
+        if (pindexNew->nHeight > nEstTotal)
+            nEstTotal = pindexNew->nHeight;
+        if ((nLoaded % 20000) == 0)
+        {
+            int subPct = static_cast<int>((nLoaded * 100) / static_cast<size_t>(nEstTotal));
+            if (subPct > 99)
+                subPct = 99;
+            uiInterface.InitProgress(10 + (subPct * 45) / 100);
+            uiInterface.InitMessage(strprintf("%s (%d%%)", _("Loading block index...").c_str(), subPct));
+        }
+
         iterator->Next();
     }
     delete iterator;
@@ -399,6 +416,10 @@ bool CTxDB::LoadBlockIndex()
         vSortedByHeight.push_back(make_pair(pindex->nHeight, pindex));
     }
     sort(vSortedByHeight.begin(), vSortedByHeight.end());
+    uiInterface.InitProgress(55);
+    uiInterface.InitMessage(_("Verifying block index..."));
+    size_t nTotalSorted = vSortedByHeight.size();
+    size_t nVerified = 0;
     BOOST_FOREACH(const PAIRTYPE(int, CBlockIndex*)& item, vSortedByHeight)
     {
         CBlockIndex* pindex = item.second;
@@ -407,7 +428,17 @@ bool CTxDB::LoadBlockIndex()
         pindex->nStakeModifierChecksum = GetStakeModifierChecksum(pindex);
         if (!CheckStakeModifierCheckpoints(pindex->nHeight, pindex->nStakeModifierChecksum))
             return error("CTxDB::LoadBlockIndex() : Failed stake modifier checkpoint height=%d, modifier=0x%016"PRIx64, pindex->nHeight, pindex->nStakeModifier);
+        ++nVerified;
+        if (nTotalSorted > 0 && (nVerified % 50000) == 0)
+        {
+            int vPct = static_cast<int>((nVerified * 100) / nTotalSorted);
+            if (vPct > 99)
+                vPct = 99;
+            uiInterface.InitProgress(55 + (vPct * 20) / 100);
+            uiInterface.InitMessage(strprintf("%s (%d%%)", _("Verifying block index...").c_str(), vPct));
+        }
     }
+    uiInterface.InitProgress(75);
 
     // Load hashBestChain pointer to end of best chain
     if (!ReadHashBestChain(hashBestChain))

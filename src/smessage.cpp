@@ -1978,7 +1978,7 @@ static bool ScanBlock(CBlock& block, CTxDB& txdb, SecMsgDB& addrpkdb,
     // -- should have LOCK(cs_smsg) where db is opened
     BOOST_FOREACH(CTransaction& tx, block.vtx)
     {
-        if (!IsStandardTx(tx))
+        if (tx.IsCoinBase() || !IsStandardTx(tx))
             continue; // leave out coinbase and others
         
         /*
@@ -2012,7 +2012,8 @@ static bool ScanBlock(CBlock& block, CTxDB& txdb, SecMsgDB& addrpkdb,
                 // -- opcode is the length of the following data, compressed public key is always 33
                 if (opcode == 33)
                 {
-                    key.SetPubKey(vch);
+                    if (!key.SetPubKey(vch))
+                        continue;
                     
                     key.SetCompressedPubKey(); // ensure key is compressed
                     CPubKey pubKey = key.GetPubKey();
@@ -2090,6 +2091,9 @@ bool SecureMsgScanBlock(CBlock& block)
     called from ProcessMessage() in main where strCommand == "block"
     */
     
+    if (!fSecMsgEnabled)
+        return true;
+
     if (fDebugSmsg)
         printf("SecureMsgScanBlock().\n");
     

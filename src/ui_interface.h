@@ -76,6 +76,9 @@ public:
     /** Progress message during initialization. */
     boost::signals2::signal<void (const std::string &message)> InitMessage;
 
+    /** Progress percentage (0-100) during initialization. */
+    boost::signals2::signal<void (int nProgress)> InitProgress;
+
     /** Initiate client shutdown. */
     boost::signals2::signal<void ()> QueueShutdown;
 
