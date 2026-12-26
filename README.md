@@ -5,13 +5,13 @@
 > **Branch:** `light-wallet` (`v1.1.1.1XM-lite`)
 > **Best for:** Everyday desktop and CLI end users who want fast initial sync, a smaller disk footprint, quick coin transactions, and ShadowSend encrypted messaging.
 >
-> *Running a production server, staking node, block producer, or public message relay?* See the **[`update-xccx-core` branch](https://github.com/5erendipity/BlockChainCoinX/tree/update-xccx-core)** (full unpruned archival node).
+> *Running a production server, staking node, block producer, or public message relay?* See the **[`xccx-core` branch](https://github.com/5erendipity/BlockChainCoinX/tree/xccx-core)** (full unpruned archival node).
 
 ---
 
 ## Which Edition Should I Use?
 
-| Feature | **Lite Wallet (`light-wallet`)** *(this branch)* | **Core (`update-xccx-core`)** |
+| Feature | **Lite Wallet (`light-wallet`)** *(this branch)* | **Core (`xccx-core`)** |
 | :--- | :--- | :--- |
 | **Best Application** | Everyday desktop & CLI users, fast sync, smaller disk footprint, fast coin transactions & encrypted messaging | Production servers, full-node PoS staking, block production, API/explorer backends, encrypted message relay |
 | **Blockchain Storage** | Pruned UTXO chain (`-prune=48`, **~680 MB** on disk) | Full archival chain (`txindex=1`, ~1.6 GB+) |
