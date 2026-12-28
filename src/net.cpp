@@ -1239,10 +1239,9 @@ void MapPort()
 // The first name is used as information source for addrman.
 // The second name should resolve to a list of seed addresses.
 static const char *strDNSSeed[][2] = {
-    {"45.77.245.174", "45.77.245.174"},
     {"139.180.174.204", "139.180.174.204"},
-    {"216.238.74.142", "216.238.74.142"},
     {"70.34.208.202", "70.34.208.202"},
+    {"144.202.18.142", "144.202.18.142"},
 };
 
 void ThreadDNSAddressSeed(void* parg)
@@ -1313,6 +1312,9 @@ void ThreadDNSAddressSeed2(void* parg)
 
 unsigned int pnSeed[] =
 {
+    0xccaeb48b, // 139.180.174.204
+    0xcad02246, // 70.34.208.202
+    0x8e12ca90, // 144.202.18.142
 };
 
 void DumpAddresses()
