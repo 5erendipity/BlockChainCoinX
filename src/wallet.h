@@ -81,6 +81,25 @@ private:
     // the maximum wallet format version: memory-only variable that specifies to what version this wallet may be upgraded
     int nWalletMaxVersion;
 
+    // Memory-only staking kernel metadata cache (keyed by CWalletTx pointer).
+    // Avoids per-second Scrypt block hashing, LevelDB/blk*.dat disk reads, and stake-modifier chain walks.
+    // Reorg-safe: validated via O(1) CBlockIndex::IsInMainChain() whenever pindexBest changes.
+    struct CStakeKernelCacheEntry
+    {
+        uint256 hashBlock;
+        const CBlockIndex* pindexBlock;
+        unsigned int nTimeBlockFrom;
+        unsigned int nTxPrevOffset;
+        const CBlockIndex* pindexModifier;
+        uint64_t nStakeModifier;
+
+        CStakeKernelCacheEntry()
+            : hashBlock(0), pindexBlock(NULL), nTimeBlockFrom(0), nTxPrevOffset(0), pindexModifier(NULL), nStakeModifier(0) {}
+    };
+    mutable CCriticalSection cs_stakeCache;
+    mutable std::map<const CWalletTx*, CStakeKernelCacheEntry> mapStakeKernelCache;
+    mutable const CBlockIndex* pindexStakeCacheTip;
+
 public:
     /// Main wallet lock.
     /// This lock protects all the fields added by CWallet
@@ -120,6 +139,8 @@ public:
         pwalletdbEncryption = NULL;
         nOrderPosNext = 0;
         nTimeFirstKey = 0;
+        mapStakeKernelCache.clear();
+        pindexStakeCacheTip = NULL;
     }
 
     std::map<uint256, CWalletTx> mapWallet;
@@ -576,6 +597,19 @@ public:
         if (nOut >= vfSpent.size())
             return false;
         return (!!vfSpent[nOut]);
+    }
+
+    // Fast memory-only check: returns false when every non-zero output is already marked spent.
+    // Ignoring nValue == 0 lets spent coinstake txs (whose empty marker vout[0] is never spent)
+    // short-circuit before expensive mapBlockIndex/IsMine lookups.
+    bool HasUnspentValue() const
+    {
+        for (unsigned int i = 0; i < vout.size(); i++)
+        {
+            if (vout[i].nValue > 0 && !IsSpent(i))
+                return true;
+        }
+        return false;
     }
 
     int64_t GetDebit() const

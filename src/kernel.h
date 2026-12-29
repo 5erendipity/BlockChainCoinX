@@ -36,4 +36,12 @@ bool CheckStakeModifierCheckpoints(int nHeight, unsigned int nStakeModifierCheck
 // Get time weight using supplied timestamps
 int64_t GetWeight(int64_t nIntervalBeginning, int64_t nIntervalEnd);
 
+// Resolve the stake modifier and its generating CBlockIndex* for a given source block hash.
+// Caller must hold cs_main.
+bool GetKernelStakeModifierIndex(uint256 hashBlockFrom, uint64_t& nStakeModifier, const CBlockIndex*& pindexModifier, bool fPrintProofOfStake=false);
+
+// Check whether stake kernel meets hash target using a pre-resolved stake modifier and block metadata.
+// Identical preimage and target comparison to CheckStakeKernelHash (zero disk I/O, Scrypt hash, or modifier walk).
+bool CheckStakeKernelHashWithModifier(unsigned int nBits, uint64_t nStakeModifier, unsigned int nTimeBlockFrom, unsigned int nTxPrevOffset, unsigned int nTimeTxPrev, int64_t nValueIn, unsigned int nPrevout, unsigned int nTimeTx, uint256& hashProofOfStake, uint256& targetProofOfStake, bool fPrintProofOfStake=false);
+
 #endif // PPCOIN_KERNEL_H
