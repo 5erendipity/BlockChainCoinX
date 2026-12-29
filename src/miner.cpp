@@ -81,6 +81,7 @@ public:
 uint64_t nLastBlockTx = 0;
 uint64_t nLastBlockSize = 0;
 int64_t nLastCoinStakeSearchInterval = 0;
+int64_t nLastCoinStakeSearchTime = 0;
  
 // We want to sort transactions by priority and fee, so:
 typedef boost::tuple<double, double, CTransaction*> TxPriority;
@@ -558,6 +559,13 @@ void StakeMiner(CWallet *pwallet)
                 MilliSleep(60000);
                 continue;
             }
+        }
+
+        // Avoid building and discarding a block template when SignBlock() will not search yet
+        if (nLastCoinStakeSearchTime != 0 && GetAdjustedTime() <= nLastCoinStakeSearchTime)
+        {
+            MilliSleep(nMinerSleep);
+            continue;
         }
 
         //

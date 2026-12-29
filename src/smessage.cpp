@@ -718,15 +718,22 @@ void ThreadSecureMsgPow(void* parg)
         // -- sleep at end, then fSecMsgEnabled is tested on wake
         
         SecMsgDB dbOutbox;
-        leveldb::Iterator* it;
+        leveldb::Iterator* it = NULL;
+        bool fOpened = false;
         {
             LOCK(cs_smsgDB);
             
-            if (!dbOutbox.Open("cr+"))
-                continue;
-            
-            // -- fifo (smallest key first)
-            it = dbOutbox.pdb->NewIterator(leveldb::ReadOptions());
+            if (dbOutbox.Open("cr+"))
+            {
+                // -- fifo (smallest key first)
+                it = dbOutbox.pdb->NewIterator(leveldb::ReadOptions());
+                fOpened = true;
+            }
+        }
+        if (!fOpened)
+        {
+            MilliSleep(1000);
+            continue;
         }
         // -- break up lock, SecureMsgSetHash will take long
         

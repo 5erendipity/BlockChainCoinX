@@ -91,10 +91,11 @@ private:
         unsigned int nTimeBlockFrom;
         unsigned int nTxPrevOffset;
         const CBlockIndex* pindexModifier;
+        const CBlockIndex* pindexModifierCheckedTip;
         uint64_t nStakeModifier;
 
         CStakeKernelCacheEntry()
-            : hashBlock(0), pindexBlock(NULL), nTimeBlockFrom(0), nTxPrevOffset(0), pindexModifier(NULL), nStakeModifier(0) {}
+            : hashBlock(0), pindexBlock(NULL), nTimeBlockFrom(0), nTxPrevOffset(0), pindexModifier(NULL), pindexModifierCheckedTip(NULL), nStakeModifier(0) {}
     };
     mutable CCriticalSection cs_stakeCache;
     mutable std::map<const CWalletTx*, CStakeKernelCacheEntry> mapStakeKernelCache;
@@ -430,6 +431,9 @@ public:
     mutable int64_t nCreditCached;
     mutable int64_t nAvailableCreditCached;
     mutable int64_t nChangeCached;
+    mutable const CBlockIndex* pindexBlockCached;
+    mutable uint256 hashBlockCached;
+    mutable const CBlockIndex* pindexOrphanTip;
 
     CWalletTx()
     {
@@ -471,6 +475,9 @@ public:
         nCreditCached = 0;
         nAvailableCreditCached = 0;
         nChangeCached = 0;
+        pindexBlockCached = NULL;
+        hashBlockCached = 0;
+        pindexOrphanTip = NULL;
         nOrderPos = -1;
     }
 
@@ -558,6 +565,9 @@ public:
         fAvailableCreditCached = false;
         fDebitCached = false;
         fChangeCached = false;
+        pindexBlockCached = NULL;
+        hashBlockCached = 0;
+        pindexOrphanTip = NULL;
     }
 
     void BindWallet(CWallet *pwalletIn)
@@ -610,6 +620,41 @@ public:
                 return true;
         }
         return false;
+    }
+
+    // O(1) cached main-chain depth lookup (memory-only; reorg-safe via IsInMainChain()).
+    // Avoids repeated mapBlockIndex RB-tree lookups and orphaned-tx re-hashing every second.
+    int GetDepthInMainChainFast() const
+    {
+        AssertLockHeld(cs_main);
+        if (hashBlock == 0 || nIndex == -1)
+            return GetDepthInMainChain();
+        if (hashBlock == hashBlockCached && pindexBest != NULL)
+        {
+            if (pindexBlockCached != NULL && pindexBlockCached->IsInMainChain() && fMerkleVerified)
+                return pindexBest->nHeight - pindexBlockCached->nHeight + 1;
+            if (pindexBlockCached == NULL && pindexOrphanTip == pindexBest)
+                return -1;
+        }
+        CBlockIndex* pindex = NULL;
+        int nDepth = GetDepthInMainChain(pindex);
+        hashBlockCached = hashBlock;
+        if (nDepth > 0 && pindex != NULL && fMerkleVerified)
+        {
+            pindexBlockCached = pindex;
+            pindexOrphanTip = NULL;
+        }
+        else if (nDepth < 0)
+        {
+            pindexBlockCached = NULL;
+            pindexOrphanTip = pindexBest;
+        }
+        else
+        {
+            pindexBlockCached = NULL;
+            pindexOrphanTip = NULL;
+        }
+        return nDepth;
     }
 
     int64_t GetDebit() const

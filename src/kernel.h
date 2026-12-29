@@ -44,4 +44,14 @@ bool GetKernelStakeModifierIndex(uint256 hashBlockFrom, uint64_t& nStakeModifier
 // Identical preimage and target comparison to CheckStakeKernelHash (zero disk I/O, Scrypt hash, or modifier walk).
 bool CheckStakeKernelHashWithModifier(unsigned int nBits, uint64_t nStakeModifier, unsigned int nTimeBlockFrom, unsigned int nTxPrevOffset, unsigned int nTimeTxPrev, int64_t nValueIn, unsigned int nPrevout, unsigned int nTimeTx, uint256& hashProofOfStake, uint256& targetProofOfStake, bool fPrintProofOfStake=false);
 
+// Exact floor((nValueIn * nTimeWeight) / (COIN * 86400)) without OpenSSL BIGNUM heap allocations.
+uint64_t ComputeCoinDayWeight(int64_t nValueIn, int64_t nTimeWeight);
+
+// Decode compact nBits once per staking round into 4 little-endian 64-bit limbs.
+bool PrepareTargetPerCoinDay(unsigned int nBits, uint64_t targetLimbs[4]);
+
+// Zero-allocation stack-only stake kernel check (identical math & preimage to CheckStakeKernelHashWithModifier).
+// Callers confirm any rare passing candidate with CheckStakeKernelHashWithModifier before signing.
+bool CheckStakeKernelHashFast(const uint64_t targetLimbs[4], uint64_t nStakeModifier, unsigned int nTimeBlockFrom, unsigned int nTxPrevOffset, unsigned int nTimeTxPrev, int64_t nValueIn, unsigned int nPrevout, unsigned int nTimeTx);
+
 #endif // PPCOIN_KERNEL_H
