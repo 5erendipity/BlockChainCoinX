@@ -75,6 +75,7 @@ OBJS= \
     obj/wallet.o \
     obj/walletdb.o \
     obj/noui.o \
+    obj/phoenixui.o \
     obj/kernel.o \
     obj/pbkdf2.o \
     obj/scrypt.o \
@@ -91,7 +92,10 @@ OBJS= \
     obj/zerocoin/SpendMetaData.o \
     obj/zerocoin/ZeroTest.o
 
-all: blockchaincoinxd.exe
+WINDRES ?= $(if $(findstring -g++,$(CXX)),$(patsubst %-g++,%-windres,$(CXX)),windres)
+PHOENIX_OBJS = $(patsubst obj/init.o,obj/init-phoenix.o,$(OBJS)) obj/phoenix-res.o
+
+all: blockchaincoinx.exe blockchaincoinxd.exe
 
 LIBS += $(CURDIR)/leveldb/libleveldb.a $(CURDIR)/leveldb/libmemenv.a -lshlwapi
 DEFS += $(addprefix -I,$(CURDIR)/leveldb/include)
@@ -100,6 +104,12 @@ OBJS += obj/txdb-leveldb.o
 leveldb/libleveldb.a:
 	cd leveldb; make; cd ..
 obj/txdb-leveldb.o: leveldb/libleveldb.a
+
+obj/init-phoenix.o: init.cpp $(HEADERS)
+	$(CXX) -c $(CFLAGS) -DPHOENIX_STANDALONE -o $@ $<
+
+obj/phoenix-res.o: phoenix-res.rc ../phoenix/assets/xccx-desktop.ico clientversion.h
+	$(WINDRES) -I. -o $@ -i $<
 
 obj/%.o: %.cpp $(HEADERS)
 	$(CXX) -c $(CFLAGS) -o $@ $<
@@ -113,11 +123,14 @@ obj/scrypt-x86.o: scrypt-x86.S
 obj/scrypt-x86_64.o: scrypt-x86_64.S
 	$(CXX) -c $(CFLAGS) -o $@ $<
 
+blockchaincoinx.exe: $(PHOENIX_OBJS)
+	$(CXX) $(CFLAGS) $(LDFLAGS) -o $@ $(LIBPATHS) $^ $(LIBS)
+
 blockchaincoinxd.exe: $(OBJS:obj/%=obj/%)
 	$(CXX) $(CFLAGS) $(LDFLAGS) -o $@ $(LIBPATHS) $^ $(LIBS)
 
 clean:
-	-del /Q blockchaincoinxd
+	-del /Q blockchaincoinx.exe blockchaincoinxd.exe blockchaincoinxd
 	-del /Q obj\*
 	-del /Q obj\zerocoin\*
 

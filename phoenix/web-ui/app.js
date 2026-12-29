@@ -24,6 +24,14 @@
     previewMode: new URLSearchParams(window.location.search).get('preview') === '1',
     sessionToken: null,
     connected: false,
+    shuttingDown: false,
+    meta: {
+      datadir: '',
+      portable: false,
+      embedded: false,
+    },
+    labels: {},
+    internalAddrs: new Set(),
     info: null,
     staking: null,
     transactions: [],
@@ -43,6 +51,8 @@
     utxoSearch: '',
     selectedQrAddress: null,
     selectedSmsgPeer: null,
+    smsgComposingNew: false,
+    editingLabelAddr: null,
     pendingSend: null,
     pollTimer: null,
   };
@@ -122,6 +132,95 @@
         () => showToast('Clipboard copy blocked by browser.', 'err')
       );
     }
+  }
+
+  /* ---- Address Ownership & Natural Labels ---- */
+  function isInternalAddress(address) {
+    return Boolean(address && state.internalAddrs.has(address));
+  }
+
+  function getAddressLabel(address) {
+    if (!address) return '';
+    const custom = state.labels && typeof state.labels[address] === 'string' ? state.labels[address].trim() : '';
+    if (custom) return custom;
+    const recv = state.receivedAddresses.find((r) => r && r.address === address && r.account);
+    if (recv && recv.account) return String(recv.account);
+    const key = state.smsg.keys.find((k) => k && k.address === address && k.label);
+    if (key && key.label) return String(key.label);
+    return '';
+  }
+
+  function rebuildInternalAddressSet(groupings) {
+    const owned = new Set();
+    state.receivedAddresses.forEach((r) => {
+      if (r && r.address) owned.add(String(r.address));
+    });
+    state.utxos.forEach((u) => {
+      if (u && u.address) owned.add(String(u.address));
+    });
+    state.smsg.keys.forEach((k) => {
+      if (k && k.address) owned.add(String(k.address));
+    });
+    state.transactions.forEach((tx) => {
+      if (
+        tx &&
+        tx.address &&
+        (tx.category === 'receive' || tx.category === 'generate' || tx.category === 'immature' || tx.generated)
+      ) {
+        owned.add(String(tx.address));
+      }
+    });
+    if (Array.isArray(groupings)) {
+      groupings.forEach((group) => {
+        if (!Array.isArray(group)) return;
+        group.forEach((entry) => {
+          if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0]) {
+            owned.add(entry[0]);
+          }
+        });
+      });
+    }
+    state.internalAddrs = owned;
+  }
+
+  function openLabelModal(address) {
+    if (!address) return;
+    state.editingLabelAddr = address;
+    const internal = isInternalAddress(address);
+    $('label-modal-addr').textContent = address;
+    const kindEl = $('label-modal-kind');
+    kindEl.textContent = internal ? 'Internal (Your Wallet)' : 'External Contact / Address';
+    kindEl.className = internal ? 'status-ok' : 'meta-text';
+    $('label-modal-input').value = getAddressLabel(address);
+    openModal('modal-label');
+    window.setTimeout(() => {
+      const inp = $('label-modal-input');
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }, 30);
+  }
+
+  function renderAddressButton(address, showFull) {
+    if (!address) {
+      return el('span', 'meta-text', 'Internal');
+    }
+    const internal = isInternalAddress(address);
+    const label = getAddressLabel(address);
+    const btn = el('button', `addr-btn ${internal ? 'is-internal' : 'is-external'}`);
+    btn.type = 'button';
+    btn.title = `${address} (${internal ? 'Internal wallet address' : 'External address'}) — Click to edit label`;
+
+    if (label) {
+      btn.appendChild(el('span', 'addr-label', label));
+      btn.appendChild(el('span', 'addr-hash-sub mono', showFull ? address : shortHash(address, 10, 8)));
+    } else {
+      btn.appendChild(el('span', 'mono', showFull ? address : shortHash(address, 12, 8)));
+    }
+
+    btn.addEventListener('click', () => openLabelModal(address));
+    return btn;
   }
 
   /* ---- Bridge HTTP Client ---- */
@@ -224,10 +323,13 @@
     $('connection-banner').hidden = false;
     $('connection-banner-title').textContent = 'Static UI Preview (No Local Daemon Attached)';
     $('connection-banner-text').textContent =
-      'Showing live public mainnet telemetry from the workspace monitor. Run phoenix_bridge.py or phoenix-bridge.mjs alongside local blockchaincoinxd on 127.0.0.1 for live wallet balances, sending, staking, and ShadowSend.';
+      'Showing live public mainnet telemetry from the workspace monitor. Run blockchaincoinx.exe (or phoenix_bridge.py) locally on 127.0.0.1 for live wallet balances, labels, sending, staking, and ShadowSend.';
     $('sidebar-conn-state').textContent = 'Preview';
     $('nd-origin').textContent = window.location.origin;
+    $('nd-datadir').textContent = 'Preview mode (no local datadir)';
     $('nd-session-mode').textContent = 'Workspace Static Preview (Read-Only)';
+    const shutBtn = $('btn-safe-shutdown');
+    if (shutBtn) shutBtn.hidden = true;
 
     try {
       const res = await fetch('/api/monitor/snapshot');
@@ -250,19 +352,22 @@
   }
 
   async function refreshAll() {
+    if (state.shuttingDown) return;
     if (state.previewMode) {
       await refreshPreviewMainnet();
       return;
     }
 
     try {
-      const [info, staking, txs, recvs, utxos, peers] = await Promise.all([
+      const [info, staking, txs, recvs, utxos, peers, groupings, metaResp] = await Promise.all([
         rpc('getinfo'),
         rpc('getstakinginfo').catch(() => null),
         rpc('listtransactions', ['', 200]).catch(() => []),
         rpc('listreceivedbyaddress', [0, true]).catch(() => []),
         rpc('listunspent', [0, 9999999]).catch(() => []),
         rpc('getpeerinfo').catch(() => []),
+        rpc('listaddressgroupings').catch(() => []),
+        apiPost('/api/meta', {}).catch(() => null),
       ]);
 
       state.connected = true;
@@ -273,6 +378,19 @@
       state.utxos = Array.isArray(utxos) ? utxos : [];
       state.peers = Array.isArray(peers) ? peers : [];
 
+      if (metaResp && typeof metaResp === 'object') {
+        state.meta = {
+          datadir: typeof metaResp.datadir === 'string' ? metaResp.datadir : '',
+          portable: Boolean(metaResp.portable),
+          embedded: Boolean(metaResp.embedded),
+        };
+        if (metaResp.labels && typeof metaResp.labels === 'object') {
+          state.labels = metaResp.labels;
+        }
+      }
+
+      rebuildInternalAddressSet(groupings);
+
       $('connection-banner').hidden = true;
       renderAll();
 
@@ -280,19 +398,20 @@
         refreshSmsg();
       }
     } catch (err) {
+      if (state.shuttingDown) return;
       state.connected = false;
       $('sidebar-conn-state').textContent = 'Offline';
       $('connection-banner').hidden = false;
-      $('connection-banner-title').textContent = 'Unable to reach local PhoeniX bridge';
+      $('connection-banner-title').textContent = 'Unable to reach local PhoeniX daemon';
       $('connection-banner-text').textContent =
         err instanceof Error
           ? err.message
-          : 'Confirm blockchaincoinxd is running and reopen the wallet via the PhoeniX launcher.';
+          : 'Confirm blockchaincoinx is running and reopen the wallet via the PhoeniX launcher.';
     }
   }
 
   async function refreshSmsg() {
-    if (!state.connected) return;
+    if (!state.connected || state.shuttingDown) return;
     try {
       const data = await apiPost('/api/smsg/state', {});
       state.smsg = {
@@ -303,6 +422,9 @@
         outbox: Array.isArray(data.outbox) ? data.outbox : [],
         buckets: data.buckets || null,
       };
+      state.smsg.keys.forEach((k) => {
+        if (k && k.address) state.internalAddrs.add(String(k.address));
+      });
       renderShadowSend();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to sync ShadowSend.', 'err');
@@ -319,7 +441,7 @@
     const immature = Number(info.newmint || 0);
     const total = avail + stakingAmt + immature;
 
-    $('sidebar-conn-state').textContent = 'Connected';
+    $('sidebar-conn-state').textContent = state.meta.portable ? 'Portable USB' : 'Connected';
     $('sidebar-height').textContent = fmtInt(info.blocks);
     $('sidebar-peers').textContent = fmtInt(info.connections);
 
@@ -375,6 +497,9 @@
     renderReceiveView();
     renderStakingView();
     renderNodeView();
+    if (state.view === 'shadowsend') {
+      renderShadowSend();
+    }
   }
 
   function txCategoryLabel(tx) {
@@ -403,7 +528,11 @@
       const amtClass = amt > 0 ? 'status-ok' : amt < 0 ? 'status-warn' : '';
 
       tr.appendChild(el('td', '', cat));
-      tr.appendChild(el('td', 'mono', tx.address ? shortHash(tx.address, 12, 8) : 'Internal'));
+
+      const addrTd = document.createElement('td');
+      addrTd.appendChild(renderAddressButton(tx.address || '', false));
+      tr.appendChild(addrTd);
+
       if (includeTxid) {
         const txTd = document.createElement('td');
         const btn = el('button', 'text-btn mono', shortHash(tx.txid || '', 10, 8));
@@ -432,7 +561,8 @@
         return false;
       }
       if (q) {
-        const hay = `${tx.address || ''} ${tx.txid || ''} ${tx.account || ''}`.toLowerCase();
+        const lbl = getAddressLabel(tx.address || '');
+        const hay = `${tx.address || ''} ${lbl} ${tx.txid || ''} ${tx.account || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -458,14 +588,40 @@
     } else {
       stage.appendChild(el('div', 'qr-empty', 'QR encoding unavailable for this address length.'));
     }
-    $('qr-address-text').textContent = address;
+    const lbl = getAddressLabel(address);
+    $('qr-address-text').textContent = lbl ? `${lbl} · ${address}` : address;
     $('btn-copy-qr-addr').disabled = false;
   }
 
   function renderReceiveView() {
     const tbody = $('receive-tbody');
     clearNode(tbody);
-    if (!state.receivedAddresses.length) {
+
+    // Combine owned receiving addresses + any labeled external addresses so users can manage all labels in one place
+    const rows = [];
+    const seen = new Set();
+
+    state.receivedAddresses.forEach((item) => {
+      if (!item || !item.address) return;
+      seen.add(item.address);
+      rows.push({
+        address: item.address,
+        internal: true,
+        amount: Number(item.amount || 0),
+      });
+    });
+
+    Object.keys(state.labels || {}).forEach((addr) => {
+      if (!addr || seen.has(addr)) return;
+      seen.add(addr);
+      rows.push({
+        address: addr,
+        internal: isInternalAddress(addr),
+        amount: null,
+      });
+    });
+
+    if (!rows.length) {
       const tr = document.createElement('tr');
       const td = el('td', 'empty-cell', 'No receiving addresses yet. Click New Address to create one.');
       td.colSpan = 4;
@@ -474,15 +630,23 @@
       return;
     }
 
-    if (!state.selectedQrAddress && state.receivedAddresses[0]?.address) {
-      selectQrAddress(state.receivedAddresses[0].address);
+    if (!state.selectedQrAddress && rows[0]?.address) {
+      selectQrAddress(rows[0].address);
     }
 
-    state.receivedAddresses.forEach((item) => {
+    rows.forEach((item) => {
       const tr = document.createElement('tr');
-      tr.appendChild(el('td', '', item.account || '(Default)'));
-      tr.appendChild(el('td', 'mono', item.address || '—'));
-      tr.appendChild(el('td', 'num mono tabular', fmtAmount(Number(item.amount || 0), 4)));
+
+      const addrTd = document.createElement('td');
+      addrTd.appendChild(renderAddressButton(item.address, true));
+      tr.appendChild(addrTd);
+
+      tr.appendChild(
+        el('td', item.internal ? 'status-ok' : 'meta-text', item.internal ? 'Internal' : 'External')
+      );
+      tr.appendChild(
+        el('td', 'num mono tabular', item.amount === null ? '—' : fmtAmount(item.amount, 4))
+      );
 
       const actTd = el('td', 'num');
       const qrBtn = el('button', 'btn btn-secondary btn-sm', 'QR');
@@ -514,7 +678,8 @@
     const q = state.utxoSearch.trim().toLowerCase();
     const list = state.utxos.filter((u) => {
       if (!q) return true;
-      return `${u.address || ''} ${u.txid || ''}`.toLowerCase().includes(q);
+      const lbl = getAddressLabel(u.address || '');
+      return `${u.address || ''} ${lbl} ${u.txid || ''}`.toLowerCase().includes(q);
     });
 
     const tbody = $('utxo-tbody');
@@ -532,7 +697,9 @@
       const tr = document.createElement('tr');
       const confs = Number(u.confirmations || 0);
       const mature = confs >= 56; // ~1h min stake age at ~64s blocks
-      tr.appendChild(el('td', 'mono', shortHash(u.address || '', 12, 8)));
+      const addrTd = document.createElement('td');
+      addrTd.appendChild(renderAddressButton(u.address || '', false));
+      tr.appendChild(addrTd);
       tr.appendChild(el('td', 'mono', `${shortHash(u.txid || '', 10, 6)}:${u.vout}`));
       tr.appendChild(el('td', 'num mono tabular', fmtInt(confs)));
       tr.appendChild(el('td', mature ? 'status-ok' : 'status-warn', mature ? 'Stake-ready' : 'Maturing'));
@@ -557,6 +724,46 @@
     return raw;
   }
 
+  function parseSmsgTimeMs(timeStr) {
+    if (!timeStr || typeof timeStr !== 'string') return 0;
+    const m = timeStr.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/);
+    if (m) {
+      const parsed = Date.parse(`${m[1]}T${m[2]}`);
+      if (!Number.isNaN(parsed)) return parsed;
+    }
+    const fallback = Date.parse(timeStr);
+    return Number.isNaN(fallback) ? 0 : fallback;
+  }
+
+  function hasReplyablePeer() {
+    return (
+      !state.smsgComposingNew &&
+      Boolean(state.selectedSmsgPeer) &&
+      state.selectedSmsgPeer !== 'Anonymous' &&
+      state.selectedSmsgPeer !== 'Unknown'
+    );
+  }
+
+  function peerDisplayTitle(peer) {
+    if (!peer || peer === 'Anonymous' || peer === 'Unknown') return peer || 'Unknown';
+    const lbl = getAddressLabel(peer);
+    return lbl ? `${lbl} (${shortHash(peer, 8, 6)})` : shortHash(peer, 12, 8);
+  }
+
+  function syncSmsgComposerUi() {
+    const recipientRow = $('smsg-recipient-row');
+    const bodyInput = $('smsg-body');
+    const labelPeerBtn = $('btn-smsg-label-peer');
+    const replyMode = hasReplyablePeer();
+    if (recipientRow) recipientRow.hidden = replyMode;
+    if (labelPeerBtn) labelPeerBtn.hidden = !replyMode;
+    if (bodyInput) {
+      bodyInput.placeholder = replyMode
+        ? `Reply to ${peerDisplayTitle(state.selectedSmsgPeer)} (Enter to send, Shift+Enter for new line)...`
+        : 'Write encrypted ShadowSend message (Enter to send, Shift+Enter for new line)...';
+    }
+  }
+
   function renderShadowSend() {
     const select = $('smsg-from-select');
     const prevVal = select.value;
@@ -567,7 +774,8 @@
       select.appendChild(opt);
     } else {
       state.smsg.keys.forEach((k) => {
-        const opt = el('option', '', `${shortHash(k.address, 10, 8)}${k.label ? ` (${k.label})` : ''}`);
+        const lbl = getAddressLabel(k.address);
+        const opt = el('option', '', lbl ? `${lbl} · ${shortHash(k.address, 8, 6)}` : shortHash(k.address, 10, 8));
         opt.value = k.address;
         select.appendChild(opt);
       });
@@ -583,7 +791,7 @@
         ? 'Unlock wallet to decrypt inbox/outbox.'
         : 'Buckets: —';
 
-    // Group inbox + outbox by peer address
+    // Group inbox + outbox by peer address and sort chronologically
     const byPeer = new Map();
     const pushMsg = (peer, item) => {
       const key = peer || 'Anonymous';
@@ -591,32 +799,50 @@
       byPeer.get(key).push(item);
     };
 
-    state.smsg.inbox.forEach((m) => {
+    state.smsg.inbox.forEach((m, idx) => {
+      const timeStr = m.sent || m.received || '';
       pushMsg(m.from || 'Anonymous', {
         direction: 'in',
         peer: m.from || 'Anonymous',
         from: m.from || 'Anonymous',
         to: m.to || '',
         time: m.received || m.sent || '',
+        ts: parseSmsgTimeMs(timeStr),
+        seq: idx,
         text: formatSmsgText(m.text || ''),
       });
     });
 
-    state.smsg.outbox.forEach((m) => {
+    state.smsg.outbox.forEach((m, idx) => {
+      const timeStr = m.sent || '';
       pushMsg(m.to || 'Unknown', {
         direction: 'out',
         peer: m.to || 'Unknown',
         from: m.from || '',
         to: m.to || '',
-        time: m.sent || '',
+        time: timeStr,
+        ts: parseSmsgTimeMs(timeStr),
+        seq: 100000 + idx,
         text: formatSmsgText(m.text || ''),
       });
     });
 
+    byPeer.forEach((msgs) => {
+      msgs.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
+    });
+
     const threadList = $('smsg-thread-list');
     clearNode(threadList);
-    const peers = Array.from(byPeer.keys());
+    const peers = Array.from(byPeer.keys()).sort((a, b) => {
+      const la = byPeer.get(a);
+      const lb = byPeer.get(b);
+      const ta = la && la.length ? la[la.length - 1].ts : 0;
+      const tb = lb && lb.length ? lb[lb.length - 1].ts : 0;
+      return tb - ta;
+    });
+
     if (!peers.length) {
+      state.selectedSmsgPeer = null;
       threadList.appendChild(
         el(
           'div',
@@ -625,22 +851,29 @@
         )
       );
     } else {
-      if (!state.selectedSmsgPeer || !byPeer.has(state.selectedSmsgPeer)) {
+      if (!state.smsgComposingNew && (!state.selectedSmsgPeer || !byPeer.has(state.selectedSmsgPeer))) {
         state.selectedSmsgPeer = peers[0];
       }
       peers.forEach((peer) => {
         const msgs = byPeer.get(peer) || [];
         const latest = msgs[msgs.length - 1];
-        const btn = el('button', `thread-btn ${peer === state.selectedSmsgPeer ? 'is-active' : ''}`);
+        const isActive = !state.smsgComposingNew && peer === state.selectedSmsgPeer;
+        const internal = isInternalAddress(peer);
+        const lbl = getAddressLabel(peer);
+        const btn = el('button', `thread-btn ${isActive ? 'is-active' : ''}`);
         btn.type = 'button';
-        btn.appendChild(el('div', 'thread-addr', peer));
+        const titleEl = el(
+          'div',
+          `thread-addr ${internal ? 'status-ok' : ''}`,
+          lbl ? `${lbl} · ${shortHash(peer, 8, 6)}` : peer
+        );
+        btn.appendChild(titleEl);
         btn.appendChild(el('div', 'thread-preview', latest ? latest.text : ''));
         btn.addEventListener('click', () => {
+          state.smsgComposingNew = false;
           state.selectedSmsgPeer = peer;
-          if (peer !== 'Anonymous' && peer !== 'Unknown') {
-            $('smsg-to-addr').value = peer;
-          }
           renderShadowSend();
+          $('smsg-body').focus();
         });
         threadList.appendChild(btn);
       });
@@ -648,13 +881,20 @@
 
     const stream = $('smsg-message-stream');
     clearNode(stream);
-    const activeMsgs = state.selectedSmsgPeer ? byPeer.get(state.selectedSmsgPeer) || [] : [];
-    $('smsg-active-peer').textContent = state.selectedSmsgPeer
-      ? `Conversation · ${shortHash(state.selectedSmsgPeer, 12, 8)}`
-      : 'Encrypted Messages';
+    const activeMsgs =
+      !state.smsgComposingNew && state.selectedSmsgPeer ? byPeer.get(state.selectedSmsgPeer) || [] : [];
+    $('smsg-active-peer').textContent = state.smsgComposingNew
+      ? 'New Encrypted Conversation'
+      : state.selectedSmsgPeer
+        ? `Conversation · ${peerDisplayTitle(state.selectedSmsgPeer)}`
+        : 'Encrypted Messages';
 
-    if (!activeMsgs.length) {
-      stream.appendChild(el('div', 'empty-inline', 'Select a conversation or compose a new encrypted message below.'));
+    if (state.smsgComposingNew) {
+      stream.appendChild(
+        el('div', 'empty-inline', 'Enter a recipient XCCX address below to start a new encrypted conversation.')
+      );
+    } else if (!activeMsgs.length) {
+      stream.appendChild(el('div', 'empty-inline', 'Select a conversation or click New Chat to start one.'));
     } else {
       activeMsgs.forEach((m) => {
         const item = el('div', `msg-item ${m.direction === 'out' ? 'is-outgoing' : ''}`);
@@ -667,6 +907,8 @@
       });
       stream.scrollTop = stream.scrollHeight;
     }
+
+    syncSmsgComposerUi();
   }
 
   function renderNodeView() {
@@ -677,8 +919,13 @@
     $('nd-supply').textContent =
       typeof info.moneysupply === 'number' ? `${fmtAmount(info.moneysupply, 2)} XCCX` : '—';
     $('nd-offset').textContent = info.timeoffset !== undefined ? `${info.timeoffset}s` : '—';
+    $('nd-datadir').textContent = state.meta.datadir || '—';
     $('nd-origin').textContent = window.location.origin;
-    $('nd-session-mode').textContent = state.sessionToken ? 'Authenticated Loopback Session' : 'Cookie Session';
+
+    const modeParts = [];
+    modeParts.push(state.meta.embedded ? 'Embedded Daemon UI (Single Executable)' : 'Local Loopback Bridge');
+    if (state.meta.portable) modeParts.push('Portable USB ./data');
+    $('nd-session-mode').textContent = modeParts.join(' · ');
 
     $('nd-peer-count').textContent = `${state.peers.length} peers`;
     const tbody = $('nd-peers-tbody');
@@ -725,6 +972,71 @@
       btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
     });
 
+    // Safe USB Shutdown
+    $('btn-safe-shutdown').addEventListener('click', () => {
+      if (state.previewMode) return;
+      openModal('modal-shutdown');
+    });
+
+    $('btn-confirm-shutdown').addEventListener('click', async () => {
+      try {
+        await apiPost('/api/shutdown', { confirm: true });
+        state.shuttingDown = true;
+        state.connected = false;
+        if (state.pollTimer) {
+          window.clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
+        closeModal('modal-shutdown');
+        $('sidebar-conn-state').textContent = 'Stopped';
+        $('connection-banner').hidden = false;
+        $('connection-banner-title').textContent = 'Node Shutting Down Safely';
+        $('connection-banner-text').textContent =
+          'Graceful shutdown requested. Wait 5–10 seconds for blockchaincoinx to finish flushing wallet.dat and exit before unplugging a USB drive.';
+        $('btn-retry-conn').hidden = true;
+        $('btn-safe-shutdown').disabled = true;
+        showToast('Safe shutdown initiated. Wait 5–10s before ejecting USB.', 'ok');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Shutdown request failed.', 'err');
+      }
+    });
+
+    // Address label editor
+    $('form-label').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const addr = state.editingLabelAddr;
+      if (!addr) return;
+      const label = $('label-modal-input').value.trim();
+      try {
+        const res = await apiPost('/api/labels', { address: addr, label });
+        if (res && res.labels && typeof res.labels === 'object') {
+          state.labels = res.labels;
+        } else if (label) {
+          state.labels[addr] = label;
+        } else {
+          delete state.labels[addr];
+        }
+        closeModal('modal-label');
+        showToast(label ? `Saved label "${label}".` : 'Cleared address label.', 'ok');
+        renderAll();
+        if (state.selectedQrAddress === addr) {
+          selectQrAddress(addr);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to save label.', 'err');
+      }
+    });
+
+    $('btn-label-copy').addEventListener('click', () => {
+      copyText(state.editingLabelAddr, 'address');
+    });
+
+    $('btn-smsg-label-peer').addEventListener('click', () => {
+      if (hasReplyablePeer()) {
+        openLabelModal(state.selectedSmsgPeer);
+      }
+    });
+
     // Lock / Unlock wallet
     $('btn-wallet-lock').addEventListener('click', async () => {
       if ($('btn-wallet-lock').dataset.mode === 'unlock') {
@@ -765,7 +1077,11 @@
         const res = await rpc('validateaddress', [addr]);
         const hint = $('send-addr-status');
         if (res && res.isvalid) {
-          hint.textContent = res.ismine ? 'Valid XCCX address (belongs to this wallet).' : 'Valid XCCX address.';
+          const lbl = getAddressLabel(addr);
+          const lblText = lbl ? ` · Label: ${lbl}` : '';
+          hint.textContent = res.ismine
+            ? `Valid Internal XCCX address (belongs to your wallet)${lblText}.`
+            : `Valid External XCCX address${lblText}.`;
           hint.className = 'field-hint status-ok';
         } else {
           hint.textContent = 'Invalid XCCX address.';
@@ -801,7 +1117,8 @@
         return;
       }
       state.pendingSend = { address, amount, comment };
-      $('confirm-send-addr').textContent = address;
+      const lbl = getAddressLabel(address);
+      $('confirm-send-addr').textContent = lbl ? `${lbl} (${address})` : address;
       $('confirm-send-amount').textContent = `${fmtAmount(amount, 8)} XCCX`;
       $('confirm-send-comment').textContent = comment || '(None)';
       openModal('modal-confirm-send');
@@ -831,10 +1148,15 @@
       }
       const label = $('new-addr-label').value.trim();
       try {
-        const addr = await rpc('getnewaddress', label ? [label] : []);
+        const addr = String(await rpc('getnewaddress', label ? [label] : []));
+        if (label) {
+          await apiPost('/api/labels', { address: addr, label }).catch(() => null);
+          state.labels[addr] = label;
+        }
+        state.internalAddrs.add(addr);
         $('new-addr-label').value = '';
-        selectQrAddress(String(addr));
-        showToast(`Created receiving address ${shortHash(String(addr), 12, 8)}.`, 'ok');
+        selectQrAddress(addr);
+        showToast(`Created receiving address ${shortHash(addr, 12, 8)}.`, 'ok');
         refreshAll();
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Could not create address.', 'err');
@@ -889,8 +1211,15 @@
     // ShadowSend actions
     $('btn-smsg-refresh').addEventListener('click', () => refreshSmsg());
 
+    $('btn-smsg-new').addEventListener('click', () => {
+      state.smsgComposingNew = true;
+      $('smsg-to-addr').value = '';
+      renderShadowSend();
+      $('smsg-to-addr').focus();
+    });
+
     $('btn-smsg-lookup').addEventListener('click', async () => {
-      const addr = $('smsg-to-addr').value.trim();
+      const addr = (hasReplyablePeer() ? state.selectedSmsgPeer : $('smsg-to-addr').value).trim();
       if (!addr) return;
       try {
         const res = await apiPost('/api/smsg/pubkey', { address: addr });
@@ -920,13 +1249,25 @@
       }
     });
 
+    $('smsg-body').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        $('form-smsg-send').requestSubmit();
+      }
+    });
+
     $('form-smsg-send').addEventListener('submit', async (e) => {
       e.preventDefault();
       const from = $('smsg-from-select').value;
-      const to = $('smsg-to-addr').value.trim();
+      const to = (hasReplyablePeer() ? state.selectedSmsgPeer : $('smsg-to-addr').value).trim();
       const message = $('smsg-body').value;
       const anon = $('smsg-anon-toggle').checked;
-      if (!to || !message.trim()) return;
+      if (!to) {
+        showToast('Enter a recipient XCCX address.', 'err');
+        $('smsg-to-addr').focus();
+        return;
+      }
+      if (!message.trim()) return;
       if (!anon && !from) {
         showToast('Select a local SMSG sending address or enable Anonymous.', 'err');
         return;
@@ -934,6 +1275,7 @@
       try {
         await apiPost('/api/smsg/send', { from, to, message, anon });
         $('smsg-body').value = '';
+        state.smsgComposingNew = false;
         state.selectedSmsgPeer = to;
         showToast('Encrypted ShadowSend message queued.', 'ok');
         refreshSmsg();

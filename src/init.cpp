@@ -8,6 +8,9 @@
 #include "bitcoinrpc.h"
 #include "net.h"
 #include "init.h"
+#ifndef QT_GUI
+#include "phoenixui.h"
+#endif
 #include "util.h"
 #include "ui_interface.h"
 #include "checkpoints.h"
@@ -81,6 +84,9 @@ void Shutdown(void* parg)
     if (fFirstThread)
     {
         fShutdown = true;
+#ifndef QT_GUI
+        StopPhoenixUI();
+#endif
         nTransactionsUpdated++;
 //        CTxDB().Close();
         bitdb.Flush(false);
@@ -137,6 +143,11 @@ bool AppInit(int argc, char* argv[])
         //
         // If Qt is used, parameters/bitcoin.conf are parsed in qt/bitcoin.cpp's main()
         ParseParameters(argc, argv);
+#ifdef PHOENIX_STANDALONE
+        ConfigurePortableDataDir(true);
+#else
+        ConfigurePortableDataDir(false);
+#endif
         if (!boost::filesystem::is_directory(GetDataDir(false)))
         {
             fprintf(stderr, "Error: Specified directory does not exist\n");
@@ -263,6 +274,13 @@ std::string HelpMessage()
         "  -conf=<file>           " + _("Specify configuration file (default: blockchaincoinx.conf)") + "\n" +
         "  -pid=<file>            " + _("Specify pid file (default: blockchaincoinxd.pid)") + "\n" +
         "  -datadir=<dir>         " + _("Specify data directory") + "\n" +
+#ifndef QT_GUI
+        "  -portable              " + _("Use portable ./data folder beside executable (default: 1 in blockchaincoinx, 0 in blockchaincoinxd)") + "\n" +
+        "  -phoenixui             " + _("Start embedded loopback PhoeniX UI on 127.0.0.1 (default: 1 in blockchaincoinx, 0 in blockchaincoinxd)") + "\n" +
+        "  -phoenixport=<port>    " + _("Loopback HTTP port for embedded PhoeniX UI (default: 33180)") + "\n" +
+        "  -phoenixnobrowser      " + _("Do not auto-open the PhoeniX window on startup") + "\n" +
+        "  -phoenixtab            " + _("Open PhoeniX in a normal browser tab instead of a standalone app window") + "\n" +
+#endif
         "  -wallet=<dir>          " + _("Specify wallet file (within data directory)") + "\n" +
         "  -dbcache=<n>           " + _("Set database cache size in megabytes (default: 25)") + "\n" +
         "  -dblogsize=<n>         " + _("Set database disk log size in megabytes (default: 100)") + "\n" +
@@ -489,9 +507,12 @@ bool AppInit2()
     else
         fServer = GetBoolArg("-server");
 
-    /* force fServer when running without GUI */
-#if !defined(QT_GUI)
+    /* force fServer when running headless daemon (standalone PhoeniX executes RPC in-process) */
+#if !defined(QT_GUI) && !defined(PHOENIX_STANDALONE)
     fServer = true;
+#elif defined(PHOENIX_STANDALONE)
+    if (!mapArgs["-rpcpassword"].empty())
+        fServer = true;
 #endif
     fPrintToConsole = GetBoolArg("-printtoconsole");
     fPrintToDebugger = GetBoolArg("-printtodebugger");
@@ -964,6 +985,13 @@ bool AppInit2()
     pwalletMain->ReacceptWalletTransactions();
 
 #if !defined(QT_GUI)
+#ifdef PHOENIX_STANDALONE
+    if (GetBoolArg("-phoenixui", true))
+        StartPhoenixUI();
+#else
+    if (GetBoolArg("-phoenixui", false))
+        StartPhoenixUI();
+#endif
     // Loop until process is exit()ed from shutdown() function,
     // called from ThreadRPCServer thread when a "stop" command is received.
     while (1)

@@ -138,6 +138,7 @@ OBJS= \
 	obj/wallet.o \
 	obj/walletdb.o \
 	obj/noui.o \
+	obj/phoenixui.o \
 	obj/kernel.o \
 	obj/pbkdf2.o \
 	obj/scrypt.o \
@@ -155,7 +156,9 @@ OBJS= \
 	obj/zerocoin/SpendMetaData.o \
 	obj/zerocoin/ZeroTest.o
 
-all: blockchaincoinxd
+PHOENIX_OBJS = $(patsubst obj/init.o,obj/init-phoenix.o,$(OBJS))
+
+all: blockchaincoinxd blockchaincoinx
 
 # Include LevelDB libraries
 LIBS += $(CURDIR)/leveldb/libleveldb.a $(CURDIR)/leveldb/libmemenv.a
@@ -200,13 +203,20 @@ obj/zerocoin/%.o: zerocoin/%.cpp
 	      -e '/^$$/ d' -e 's/$$/ :/' < $(@:%.o=%.d) >> $(@:%.o=%.P); \
 	  rm -f $(@:%.o=%.d)
 
-# Link the executable
+obj/init-phoenix.o: init.cpp phoenixui.h
+	@mkdir -p $(dir $@)
+	$(CXX) -c $(xCXXFLAGS) -DPHOENIX_STANDALONE -o $@ $<
+
+# Link the executables
+blockchaincoinx: $(PHOENIX_OBJS)
+	$(LINK) $(xCXXFLAGS) -o $@ $^ $(xLDFLAGS) $(LIBS)
+
 blockchaincoinxd: $(OBJS:obj/%=obj/%)
 	$(LINK) $(xCXXFLAGS) -o $@ $^ $(xLDFLAGS) $(LIBS)
 
 # Clean build artifacts
 clean:
-	-rm -f blockchaincoinxd
+	-rm -f blockchaincoinx blockchaincoinxd
 	-rm -f obj/*.o
 	-rm -f obj/zerocoin/*.o
 	-rm -f obj/*.P

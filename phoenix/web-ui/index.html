@@ -3,21 +3,18 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PhoeniX — BlockChainCoinX Local Wallet</title>
+  <title>XCCX — BlockChainCoinX Local Wallet</title>
+  <link rel="icon" type="image/png" href="./xccx-desktop.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="app-shell">
     <aside class="sidebar" aria-label="Primary navigation">
       <div class="sidebar-brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 2L4 7l8 5 8-5-8-5z" />
-            <path d="M4 12l8 5 8-5" />
-            <path d="M4 17l8 5 8-5" />
-          </svg>
+        <div class="brand-mark">
+          <img src="./xccx-logo.png" alt="XCCX" class="brand-logo" />
         </div>
-        <span class="brand-name">PhoeniX</span>
+        <span class="brand-name">XCCX</span>
       </div>
 
       <nav class="sidebar-nav" id="nav-list">
@@ -87,6 +84,9 @@
           <button type="button" class="btn btn-secondary" id="btn-refresh">
             Refresh
           </button>
+          <button type="button" class="btn btn-secondary" id="btn-safe-shutdown" title="Gracefully flush wallet.dat and stop daemon before unplugging USB">
+            Safe Shutdown
+          </button>
           <button type="button" class="btn btn-primary" id="btn-quick-send">
             Send XCCX
           </button>
@@ -150,9 +150,17 @@
           </div>
 
           <div class="panel">
-            <div class="panel-header">
+            <div class="panel-header wrap-header">
               <h2>Recent Activity</h2>
-              <button type="button" class="text-btn" id="ov-view-all-tx">View all transactions</button>
+              <div class="legend-line">
+                <span class="legend-internal">Teal = Internal (Your Wallet)</span>
+                <span aria-hidden="true">·</span>
+                <span class="legend-external">Grey = External</span>
+                <span aria-hidden="true">·</span>
+                <span>Click any address to label</span>
+                <span aria-hidden="true">·</span>
+                <button type="button" class="text-btn" id="ov-view-all-tx">View all</button>
+              </div>
             </div>
             <div class="table-wrap">
               <table class="data-table">
@@ -238,10 +246,10 @@
         <section class="view" id="view-receive" hidden>
           <div class="two-col-layout receive-layout">
             <div class="panel">
-              <div class="panel-header">
-                <h2>Receiving Addresses</h2>
+              <div class="panel-header wrap-header">
+                <h2>Receiving &amp; Labeled Addresses</h2>
                 <div class="inline-form">
-                  <input type="text" id="new-addr-label" class="input input-sm" placeholder="Label (optional)" maxlength="48" />
+                  <input type="text" id="new-addr-label" class="input input-sm" placeholder="Natural label (optional)" maxlength="64" />
                   <button type="button" class="btn btn-primary" id="btn-new-address">New Address</button>
                 </div>
               </div>
@@ -249,8 +257,8 @@
                 <table class="data-table">
                   <thead>
                     <tr>
-                      <th>Label</th>
-                      <th>Address</th>
+                      <th>Label &amp; Address</th>
+                      <th>Type</th>
                       <th class="num">Received (XCCX)</th>
                       <th class="num">Action</th>
                     </tr>
@@ -395,7 +403,10 @@
                 <div class="meta-text" id="smsg-bucket-summary">Buckets: —</div>
               </div>
               <div class="smsg-section">
-                <div class="sub-label">Conversations</div>
+                <div class="sub-label-row">
+                  <div class="sub-label">Conversations</div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-smsg-new">New Chat</button>
+                </div>
                 <div class="thread-list" id="smsg-thread-list">
                   <div class="empty-inline">No encrypted messages yet.</div>
                 </div>
@@ -413,27 +424,32 @@
             <div class="panel smsg-main-panel">
               <div class="panel-header wrap-header">
                 <h2 id="smsg-active-peer">Encrypted Messages</h2>
-                <div class="meta-text">Rendered as strict plain text · Stage 3 P2P image envelopes ready</div>
+                <div class="inline-form">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-smsg-label-peer" hidden>Label Peer</button>
+                  <div class="meta-text">Plain text · Stage 3 image envelopes ready</div>
+                </div>
               </div>
 
               <div class="message-stream" id="smsg-message-stream">
-                <div class="empty-inline">Select a conversation or compose a new encrypted message below.</div>
+                <div class="empty-inline">Select a conversation or start a new encrypted message below.</div>
               </div>
 
               <form class="smsg-compose" id="form-smsg-send">
-                <div class="compose-top-row">
-                  <input type="text" id="smsg-to-addr" class="input mono" placeholder="Recipient XCCX address" required />
+                <div class="compose-top-row" id="smsg-recipient-row">
+                  <input type="text" id="smsg-to-addr" class="input mono" placeholder="Recipient XCCX address" autocomplete="off" spellcheck="false" />
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-smsg-lookup">Check PubKey</button>
+                </div>
+                <div class="compose-bottom-row">
+                  <textarea id="smsg-body" class="input textarea" rows="2" maxlength="3800" placeholder="Write encrypted ShadowSend message (Enter to send, Shift+Enter for new line)..." required></textarea>
+                  <button type="submit" class="btn btn-primary" id="btn-smsg-send">Send</button>
+                </div>
+                <div class="compose-footer-row">
+                  <div class="field-hint" id="smsg-compose-hint">End-to-end encrypted via local daemon SMSG buckets.</div>
                   <label class="checkbox-label">
                     <input type="checkbox" id="smsg-anon-toggle" />
                     <span>Anonymous</span>
                   </label>
                 </div>
-                <div class="compose-bottom-row">
-                  <textarea id="smsg-body" class="input textarea" rows="2" maxlength="3800" placeholder="Write encrypted ShadowSend message (max 3,800 bytes)..." required></textarea>
-                  <button type="submit" class="btn btn-primary" id="btn-smsg-send">Send</button>
-                </div>
-                <div class="field-hint" id="smsg-compose-hint">End-to-end encrypted via local daemon SMSG buckets.</div>
               </form>
             </div>
           </div>
@@ -452,6 +468,7 @@
                 <div class="kv-row"><span>Wallet Version</span><span class="mono tabular" id="nd-wallet-ver">—</span></div>
                 <div class="kv-row"><span>Money Supply</span><span class="mono tabular" id="nd-supply">—</span></div>
                 <div class="kv-row"><span>Time Offset</span><span class="mono tabular" id="nd-offset">—</span></div>
+                <div class="kv-row"><span>Data Directory</span><span class="mono break-all" id="nd-datadir">—</span></div>
                 <div class="kv-row"><span>Bridge Origin</span><span class="mono" id="nd-origin">—</span></div>
                 <div class="kv-row"><span>Session Mode</span><span id="nd-session-mode">—</span></div>
               </div>
@@ -531,6 +548,49 @@
         <div class="form-actions">
           <button type="button" class="btn btn-primary" id="btn-confirm-send-exec">Broadcast Payment</button>
           <button type="button" class="btn btn-secondary" data-close-modal="modal-confirm-send">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: EDIT ADDRESS LABEL -->
+  <div class="modal-backdrop" id="modal-label" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-label-title">
+      <div class="modal-header">
+        <h3 id="modal-label-title">Edit Address Label</h3>
+        <button type="button" class="icon-btn" data-close-modal="modal-label" aria-label="Close">×</button>
+      </div>
+      <form class="form-stack" id="form-label">
+        <div class="kv-list">
+          <div class="kv-row"><span>Address</span><span class="mono break-all" id="label-modal-addr">—</span></div>
+          <div class="kv-row"><span>Ownership</span><span id="label-modal-kind">—</span></div>
+        </div>
+        <div class="field">
+          <label for="label-modal-input">Natural Language Label</label>
+          <input type="text" id="label-modal-input" class="input" maxlength="64" placeholder="e.g. Cold Vault, Staker-BasE, Alice" autocomplete="off" />
+          <div class="field-hint">Saved in phoenix-labels.json inside your datadir (travels with portable USB wallets). Leave blank to clear.</div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Save Label</button>
+          <button type="button" class="btn btn-secondary" id="btn-label-copy">Copy Address</button>
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-label">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: SAFE SHUTDOWN (USB EJECT) -->
+  <div class="modal-backdrop" id="modal-shutdown" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-shutdown-title">
+      <div class="modal-header">
+        <h3 id="modal-shutdown-title">Safe Node Shutdown</h3>
+        <button type="button" class="icon-btn" data-close-modal="modal-shutdown" aria-label="Close">×</button>
+      </div>
+      <div class="prose-stack">
+        <p>This gracefully stops <code>blockchaincoinx</code> so <code>wallet.dat</code> and LevelDB flush cleanly before you close the window or unplug a USB drive.</p>
+        <div class="form-actions">
+          <button type="button" class="btn btn-danger" id="btn-confirm-shutdown">Shut Down Safely</button>
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-shutdown">Cancel</button>
         </div>
       </div>
     </div>

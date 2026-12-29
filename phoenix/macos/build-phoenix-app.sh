@@ -28,17 +28,32 @@ chmod +x "$APP_DIR/Contents/MacOS/blockchaincoinxd"
 cp -R "$PHOENIX_DIR/bridge" "$APP_DIR/Contents/Resources/phoenix/bridge"
 cp -R "$PHOENIX_DIR/web-ui" "$APP_DIR/Contents/Resources/phoenix/web-ui"
 
+if [ -f "$PHOENIX_DIR/web-ui/xccx-desktop.png" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+  ICONSET_DIR="$OUT_DIR/XCCX.iconset"
+  rm -rf "$ICONSET_DIR"
+  mkdir -p "$ICONSET_DIR"
+  for sz in 16 32 128 256; do
+    sips -z "$sz" "$sz" "$PHOENIX_DIR/web-ui/xccx-desktop.png" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
+    sz2=$((sz * 2))
+    sips -z "$sz2" "$sz2" "$PHOENIX_DIR/web-ui/xccx-desktop.png" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/XCCX.icns"
+  rm -rf "$ICONSET_DIR"
+fi
+
 cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>PhoeniX</string>
+  <string>XCCX</string>
   <key>CFBundleDisplayName</key>
-  <string>BlockChainCoinX PhoeniX</string>
+  <string>BlockChainCoinX</string>
   <key>CFBundleIdentifier</key>
   <string>dev.blockchaincoin.phoenix</string>
+  <key>CFBundleIconFile</key>
+  <string>XCCX</string>
   <key>CFBundleVersion</key>
   <string>1.1.1.1</string>
   <key>CFBundleShortVersionString</key>

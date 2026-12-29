@@ -26,14 +26,18 @@ import json
 import mimetypes
 import os
 import platform
+import re
 import secrets
 import socket
 import sys
+import threading
 import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any
+
+BASE58_ADDR_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{25,40}$")
 
 ALLOWED_RPCS = frozenset({
     "getinfo",
@@ -44,6 +48,7 @@ ALLOWED_RPCS = frozenset({
     "listtransactions",
     "gettransaction",
     "listreceivedbyaddress",
+    "listaddressgroupings",
     "getnewaddress",
     "validateaddress",
     "sendtoaddress",
@@ -177,11 +182,48 @@ def parse_local_key_line(line: str) -> dict[str, str] | None:
     return {"address": address, "pubkey": pubkey, "label": label}
 
 
-def build_handler(web_ui_dir: Path, rpc: RpcClient, listen_port: int, boot_token: str, session_token: str):
+def load_labels(labels_path: Path) -> dict[str, str]:
+    if not labels_path.is_file():
+        return {}
+    try:
+        raw = json.loads(labels_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, str] = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and isinstance(v, str) and BASE58_ADDR_RE.match(k):
+                clean = "".join(ch for ch in v.strip() if ord(ch) >= 32)[:64]
+                if clean:
+                    out[k] = clean
+        return out
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_labels(labels_path: Path, labels: dict[str, str]) -> None:
+    labels_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = labels_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(labels, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(str(tmp_path), str(labels_path))
+
+
+def build_handler(
+    web_ui_dir: Path,
+    rpc: RpcClient,
+    listen_port: int,
+    boot_token: str,
+    session_token: str,
+    datadir: Path,
+    portable: bool,
+    on_shutdown: Any,
+):
     allowed_hosts = {f"127.0.0.1:{listen_port}", f"localhost:{listen_port}"}
     allowed_origins = {f"http://127.0.0.1:{listen_port}", f"http://localhost:{listen_port}"}
     web_root_real = os.path.realpath(str(web_ui_dir))
     boot_state = {"consumed": False}
+    labels_path = datadir / "phoenix-labels.json"
+    labels_lock = threading.Lock()
+    labels_cache = load_labels(labels_path)
 
     class PhoenixHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -388,6 +430,52 @@ def build_handler(web_ui_dir: Path, rpc: RpcClient, listen_port: int, boot_token
                     self._send_json(502, {"error": str(exc)})
                 return
 
+            if path_only == "/api/meta":
+                with labels_lock:
+                    snapshot = dict(labels_cache)
+                self._send_json(200, {
+                    "datadir": str(datadir),
+                    "portable": portable,
+                    "embedded": False,
+                    "labels": snapshot,
+                })
+                return
+
+            if path_only == "/api/labels":
+                addr = str(body.get("address") or "").strip()
+                raw_label = str(body.get("label") or "")
+                clean_label = "".join(ch for ch in raw_label.strip() if ord(ch) >= 32)[:64]
+                if not BASE58_ADDR_RE.match(addr):
+                    self._send_json(400, {"error": "Invalid XCCX address format."})
+                    return
+                with labels_lock:
+                    if clean_label:
+                        labels_cache[addr] = clean_label
+                    else:
+                        labels_cache.pop(addr, None)
+                    try:
+                        save_labels(labels_path, labels_cache)
+                    except OSError as exc:
+                        self._send_json(500, {"error": f"Failed to persist labels: {exc}"})
+                        return
+                    snapshot = dict(labels_cache)
+                self._send_json(200, {"ok": True, "labels": snapshot})
+                return
+
+            if path_only == "/api/shutdown":
+                if body.get("confirm") is not True:
+                    self._send_json(400, {"error": "Explicit confirm: true required for safe shutdown."})
+                    return
+                try:
+                    rpc.call("stop", [])
+                except RuntimeError as exc:
+                    self._send_json(502, {"error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "message": "Daemon stopping gracefully."})
+                if callable(on_shutdown):
+                    threading.Timer(0.6, on_shutdown).start()
+                return
+
             self._send_json(404, {"error": "Unknown API endpoint."})
 
         def _handle_smsg_state(self) -> None:
@@ -462,10 +550,17 @@ def main() -> int:
     parser.add_argument("--datadir", type=str, default="", help="Path to BlockChainCoinX datadir")
     parser.add_argument("--conf", type=str, default="", help="Path to blockchaincoinx.conf")
     parser.add_argument("--lite", action="store_true", help="Use blockchaincoinx-qt-lite default datadir")
+    parser.add_argument("--portable", action="store_true", help="Use portable ./data directory beside phoenix/")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the system browser")
     args = parser.parse_args()
 
-    datadir = Path(args.datadir) if args.datadir else default_datadir(args.lite)
+    if args.datadir:
+        datadir = Path(args.datadir)
+    elif args.portable:
+        datadir = Path(__file__).resolve().parent.parent.parent / "data"
+        datadir.mkdir(parents=True, exist_ok=True)
+    else:
+        datadir = default_datadir(args.lite)
     conf_path = Path(args.conf) if args.conf else (datadir / "blockchaincoinx.conf")
     cfg = read_conf(conf_path)
 
@@ -489,8 +584,21 @@ def main() -> int:
     session_token = secrets.token_urlsafe(32)
 
     rpc = RpcClient(rpc_port, rpc_user, rpc_password)
-    handler_cls = build_handler(web_ui_dir, rpc, listen_port, boot_token, session_token)
+    server_holder: dict[str, Any] = {"server": None}
+
+    def shutdown_bridge() -> None:
+        srv = server_holder.get("server")
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+
+    handler_cls = build_handler(
+        web_ui_dir, rpc, listen_port, boot_token, session_token, datadir, args.portable, shutdown_bridge
+    )
     server = http.server.ThreadingHTTPServer(("127.0.0.1", listen_port), handler_cls)
+    server_holder["server"] = server
 
     launch_url = f"http://127.0.0.1:{listen_port}/#token={boot_token}"
     print(f"[PhoeniX] Loopback UI bridge active on http://127.0.0.1:{listen_port}/ (RPC 127.0.0.1:{rpc_port})")

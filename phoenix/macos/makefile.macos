@@ -63,6 +63,7 @@ OBJS = \
   obj/wallet.o \
   obj/walletdb.o \
   obj/noui.o \
+  obj/phoenixui.o \
   obj/kernel.o \
   obj/pbkdf2.o \
   obj/scrypt.o \
@@ -78,7 +79,9 @@ OBJS = \
   obj/zerocoin/SpendMetaData.o \
   obj/zerocoin/ZeroTest.o
 
-all: blockchaincoinxd
+PHOENIX_OBJS = $(patsubst obj/init.o,obj/init-phoenix.o,$(OBJS))
+
+all: blockchaincoinx blockchaincoinxd
 
 leveldb/libleveldb.a:
 	@echo "Building LevelDB ($(ARCH))..."
@@ -94,6 +97,10 @@ obj/build.h: FORCE
 version.cpp: obj/build.h
 DEFS += -DHAVE_BUILD_INFO
 
+obj/init-phoenix.o: init.cpp phoenixui.h
+	@mkdir -p $(dir $@)
+	$(CXX) -c $(xCXXFLAGS) -DPHOENIX_STANDALONE -o $@ $<
+
 obj/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) -c $(xCXXFLAGS) -o $@ $<
@@ -102,10 +109,13 @@ obj/zerocoin/%.o: zerocoin/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) -c $(xCXXFLAGS) -o $@ $<
 
+blockchaincoinx: $(PHOENIX_OBJS)
+	$(CXX) $(ARCH_FLAGS) -o $@ $^ $(LIBS)
+
 blockchaincoinxd: $(OBJS)
 	$(CXX) $(ARCH_FLAGS) -o $@ $^ $(LIBS)
 
 clean:
-	-rm -f blockchaincoinxd obj/*.o obj/zerocoin/*.o obj/build.h
+	-rm -f blockchaincoinx blockchaincoinxd obj/*.o obj/zerocoin/*.o obj/build.h
 
 FORCE:

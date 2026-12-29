@@ -17,6 +17,8 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+const BASE58_ADDR_RE = /^[1-9A-HJ-NP-Za-km-z]{25,40}$/;
+
 const ALLOWED_RPCS = new Set([
   'getinfo',
   'getstakinginfo',
@@ -26,6 +28,7 @@ const ALLOWED_RPCS = new Set([
   'listtransactions',
   'gettransaction',
   'listreceivedbyaddress',
+  'listaddressgroupings',
   'getnewaddress',
   'validateaddress',
   'sendtoaddress',
@@ -59,7 +62,7 @@ const STATIC_MIME = {
 };
 
 function parseArgs(argv) {
-  const out = { port: 33180, rpcPort: 0, datadir: '', conf: '', lite: false, noBrowser: false };
+  const out = { port: 33180, rpcPort: 0, datadir: '', conf: '', lite: false, portable: false, noBrowser: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--port' && argv[i + 1]) out.port = Number(argv[++i]) || 33180;
@@ -67,6 +70,7 @@ function parseArgs(argv) {
     else if (a === '--datadir' && argv[i + 1]) out.datadir = argv[++i];
     else if (a === '--conf' && argv[i + 1]) out.conf = argv[++i];
     else if (a === '--lite') out.lite = true;
+    else if (a === '--portable') out.portable = true;
     else if (a === '--no-browser') out.noBrowser = true;
   }
   return out;
@@ -276,11 +280,53 @@ function openBrowser(url) {
   }
 }
 
+function sanitizeLabel(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .slice(0, 64);
+}
+
+function loadLabels(labelsPath) {
+  if (!fs.existsSync(labelsPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(labelsPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (BASE58_ADDR_RE.test(k) && typeof v === 'string') {
+        const clean = sanitizeLabel(v);
+        if (clean) out[k] = clean;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveLabels(labelsPath, labels) {
+  fs.mkdirSync(path.dirname(labelsPath), { recursive: true });
+  const tmpPath = `${labelsPath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(labels, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, labelsPath);
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const datadir = args.datadir || defaultDatadir(args.lite);
+  let datadir;
+  if (args.datadir) {
+    datadir = args.datadir;
+  } else if (args.portable) {
+    datadir = path.resolve(__dirname, '..', '..', 'data');
+    fs.mkdirSync(datadir, { recursive: true });
+  } else {
+    datadir = defaultDatadir(args.lite);
+  }
   const confPath = args.conf || path.join(datadir, 'blockchaincoinx.conf');
   const cfg = readConf(confPath);
+  const labelsPath = path.join(datadir, 'phoenix-labels.json');
+  const labelsCache = loadLabels(labelsPath);
 
   const rpcUser = process.env.XCCX_RPC_USER || cfg.rpcuser || '';
   const rpcPass = process.env.XCCX_RPC_PASSWORD || cfg.rpcpassword || '';
@@ -543,6 +589,56 @@ async function main() {
       } catch (err) {
         sendJson(res, 502, { error: err.message });
       }
+      return;
+    }
+
+    if (urlPath === '/api/meta') {
+      sendJson(res, 200, {
+        datadir,
+        portable: args.portable,
+        embedded: false,
+        labels: { ...labelsCache },
+      });
+      return;
+    }
+
+    if (urlPath === '/api/labels') {
+      const addr = String(body.address || '').trim();
+      const cleanLabel = sanitizeLabel(body.label);
+      if (!BASE58_ADDR_RE.test(addr)) {
+        sendJson(res, 400, { error: 'Invalid XCCX address format.' });
+        return;
+      }
+      if (cleanLabel) {
+        labelsCache[addr] = cleanLabel;
+      } else {
+        delete labelsCache[addr];
+      }
+      try {
+        saveLabels(labelsPath, labelsCache);
+      } catch (err) {
+        sendJson(res, 500, { error: `Failed to persist labels: ${err.message}` });
+        return;
+      }
+      sendJson(res, 200, { ok: true, labels: { ...labelsCache } });
+      return;
+    }
+
+    if (urlPath === '/api/shutdown') {
+      if (body.confirm !== true) {
+        sendJson(res, 400, { error: 'Explicit confirm: true required for safe shutdown.' });
+        return;
+      }
+      try {
+        await rpcCall(rpcPort, authHeader, 'stop', []);
+      } catch (err) {
+        sendJson(res, 502, { error: err.message });
+        return;
+      }
+      sendJson(res, 200, { ok: true, message: 'Daemon stopping gracefully.' });
+      setTimeout(() => {
+        server.close(() => process.exit(0));
+      }, 600);
       return;
     }
 
