@@ -3,9 +3,10 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 //
 // Self-contained native Win32 desktop window + built-in Windows WebView2 host.
-// - Zero external DLLs (loads EmbeddedBrowserWebView.dll directly from Windows'
-//   Evergreen WebView2 Runtime registry path — no WebView2Loader.dll needed).
-// - Zero external Edge/Chrome browser launch; owned directly by blockchaincoinx.exe.
+// - Explicit C-style COM lpVtbl ABI (100% MSVC-compatible under MinGW-w64 GCC -O3).
+// - Deferred message-pump initialization (Init -> Env -> Controller -> Navigate).
+// - Zero external DLLs required (uses WebView2Loader.dll if present beside .exe,
+//   otherwise loads EmbeddedBrowserWebView.dll directly from Windows' Evergreen runtime).
 // - Native white-background upright X icon on taskbar, title bar, and Alt+Tab.
 // - Dark Windows 11 title bar + #0b0d0e background (zero white flash).
 // - Closing the window cleanly triggers StartShutdown() to flush wallet.dat & LevelDB.
@@ -21,7 +22,6 @@
 
 #include <windows.h>
 #include <objbase.h>
-#include <unknwn.h>
 
 #include "phoenix_win32.h"
 #include "init.h"
@@ -39,12 +39,15 @@ namespace {
 // Resource ID matching src/phoenix-res.rc
 static const WORD kPhoenixIconResId = 101;
 
-// Custom window messages
-static const UINT WM_PHOENIX_SHUTDOWN = WM_APP + 101;
-static const UINT WM_PHOENIX_FALLBACK = WM_APP + 102;
+// Custom window messages (all WebView2 stages run cleanly on the active GetMessageW pump)
+static const UINT WM_PHOENIX_SHUTDOWN    = WM_APP + 101;
+static const UINT WM_PHOENIX_FALLBACK    = WM_APP + 102;
+static const UINT WM_PHOENIX_INIT_WV2    = WM_APP + 103;
+static const UINT WM_PHOENIX_CREATE_CTRL = WM_APP + 104;
+static const UINT WM_PHOENIX_SETUP_VIEW  = WM_APP + 105;
 
 // ---------------------------------------------------------------------------
-// Minimal Microsoft WebView2 COM ABI definitions (exact MIDL vtable order)
+// Explicit C-style Microsoft WebView2 COM ABI (exact MIDL lpVtbl layout)
 // ---------------------------------------------------------------------------
 
 struct EventRegistrationToken {
@@ -58,14 +61,9 @@ struct COREWEBVIEW2_COLOR {
     BYTE B;
 };
 
-struct ICoreWebView2Settings;
-struct ICoreWebView2;
-struct ICoreWebView2Controller;
-struct ICoreWebView2Controller2;
-struct ICoreWebView2Environment;
-struct ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler;
-struct ICoreWebView2CreateCoreWebView2ControllerCompletedHandler;
-
+static const IID kIID_IUnknown = {
+    0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+};
 static const IID kIID_EnvCompleted = {
     0x4E8A3389, 0xC9D8, 0x4BD2, {0xB6, 0xB5, 0x12, 0x4F, 0xEE, 0x6C, 0xC1, 0x4D}
 };
@@ -76,96 +74,145 @@ static const IID kIID_Controller2 = {
     0xC979903E, 0xD4CA, 0x4228, {0x92, 0xEB, 0x47, 0xEE, 0x3F, 0xA9, 0x6E, 0xAB}
 };
 
-struct ICoreWebView2Settings : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE get_IsScriptEnabled(BOOL* isScriptEnabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_IsScriptEnabled(BOOL isScriptEnabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_IsWebMessageEnabled(BOOL* isWebMessageEnabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_IsWebMessageEnabled(BOOL isWebMessageEnabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_AreDefaultScriptDialogsEnabled(BOOL* enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_AreDefaultScriptDialogsEnabled(BOOL enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_IsStatusBarEnabled(BOOL* enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_IsStatusBarEnabled(BOOL enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_AreDevToolsEnabled(BOOL* enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_AreDevToolsEnabled(BOOL enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_AreDefaultContextMenusEnabled(BOOL* enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_AreDefaultContextMenusEnabled(BOOL enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_AreHostObjectsAllowed(BOOL* allowed) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_AreHostObjectsAllowed(BOOL allowed) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_IsZoomControlEnabled(BOOL* enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_IsZoomControlEnabled(BOOL enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_IsBuiltInErrorPageEnabled(BOOL* enabled) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_IsBuiltInErrorPageEnabled(BOOL enabled) = 0;
+struct WV2Settings;
+struct WV2View;
+struct WV2Ctrl;
+struct WV2Ctrl2;
+struct WV2Env;
+struct WV2EnvHandler;
+struct WV2CtrlHandler;
+
+struct WV2SettingsVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(WV2Settings* This, const IID* riid, void** ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(WV2Settings* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(WV2Settings* This);
+    HRESULT (STDMETHODCALLTYPE *get_IsScriptEnabled)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_IsScriptEnabled)(WV2Settings* This, BOOL val);
+    HRESULT (STDMETHODCALLTYPE *get_IsWebMessageEnabled)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_IsWebMessageEnabled)(WV2Settings* This, BOOL val);
+    HRESULT (STDMETHODCALLTYPE *get_AreDefaultScriptDialogsEnabled)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_AreDefaultScriptDialogsEnabled)(WV2Settings* This, BOOL val);
+    HRESULT (STDMETHODCALLTYPE *get_IsStatusBarEnabled)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_IsStatusBarEnabled)(WV2Settings* This, BOOL val);
+    HRESULT (STDMETHODCALLTYPE *get_AreDevToolsEnabled)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_AreDevToolsEnabled)(WV2Settings* This, BOOL val);
+    HRESULT (STDMETHODCALLTYPE *get_AreDefaultContextMenusEnabled)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_AreDefaultContextMenusEnabled)(WV2Settings* This, BOOL val);
+    HRESULT (STDMETHODCALLTYPE *get_AreHostObjectsAllowed)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_AreHostObjectsAllowed)(WV2Settings* This, BOOL val);
+    HRESULT (STDMETHODCALLTYPE *get_IsZoomControlEnabled)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_IsZoomControlEnabled)(WV2Settings* This, BOOL val);
+    HRESULT (STDMETHODCALLTYPE *get_IsBuiltInErrorPageEnabled)(WV2Settings* This, BOOL* val);
+    HRESULT (STDMETHODCALLTYPE *put_IsBuiltInErrorPageEnabled)(WV2Settings* This, BOOL val);
+};
+struct WV2Settings {
+    const WV2SettingsVtbl* lpVtbl;
 };
 
-struct ICoreWebView2 : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE get_Settings(ICoreWebView2Settings** settings) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_Source(LPWSTR* uri) = 0;
-    virtual HRESULT STDMETHODCALLTYPE Navigate(LPCWSTR uri) = 0;
-    virtual HRESULT STDMETHODCALLTYPE NavigateToString(LPCWSTR htmlContent) = 0;
+struct WV2ViewVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(WV2View* This, const IID* riid, void** ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(WV2View* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(WV2View* This);
+    HRESULT (STDMETHODCALLTYPE *get_Settings)(WV2View* This, WV2Settings** settings);
+    HRESULT (STDMETHODCALLTYPE *get_Source)(WV2View* This, LPWSTR* uri);
+    HRESULT (STDMETHODCALLTYPE *Navigate)(WV2View* This, LPCWSTR uri);
+    HRESULT (STDMETHODCALLTYPE *NavigateToString)(WV2View* This, LPCWSTR htmlContent);
+};
+struct WV2View {
+    const WV2ViewVtbl* lpVtbl;
 };
 
-struct ICoreWebView2Controller : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE get_IsVisible(BOOL* isVisible) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_IsVisible(BOOL isVisible) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_Bounds(RECT* bounds) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_Bounds(RECT bounds) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_ZoomFactor(double* zoomFactor) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_ZoomFactor(double zoomFactor) = 0;
-    virtual HRESULT STDMETHODCALLTYPE add_ZoomFactorChanged(IUnknown* handler, EventRegistrationToken* token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE remove_ZoomFactorChanged(EventRegistrationToken token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE SetBoundsAndZoomFactor(RECT bounds, double zoomFactor) = 0;
-    virtual HRESULT STDMETHODCALLTYPE MoveFocus(int reason) = 0;
-    virtual HRESULT STDMETHODCALLTYPE add_MoveFocusRequested(IUnknown* handler, EventRegistrationToken* token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE remove_MoveFocusRequested(EventRegistrationToken token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE add_GotFocus(IUnknown* handler, EventRegistrationToken* token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE remove_GotFocus(EventRegistrationToken token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE add_LostFocus(IUnknown* handler, EventRegistrationToken* token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE remove_LostFocus(EventRegistrationToken token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE add_AcceleratorKeyPressed(IUnknown* handler, EventRegistrationToken* token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE remove_AcceleratorKeyPressed(EventRegistrationToken token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_ParentWindow(HWND* parentWindow) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_ParentWindow(HWND parentWindow) = 0;
-    virtual HRESULT STDMETHODCALLTYPE NotifyParentWindowPositionChanged(void) = 0;
-    virtual HRESULT STDMETHODCALLTYPE Close(void) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_CoreWebView2(ICoreWebView2** coreWebView2) = 0;
+struct WV2CtrlVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(WV2Ctrl* This, const IID* riid, void** ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(WV2Ctrl* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(WV2Ctrl* This);
+    HRESULT (STDMETHODCALLTYPE *get_IsVisible)(WV2Ctrl* This, BOOL* isVisible);
+    HRESULT (STDMETHODCALLTYPE *put_IsVisible)(WV2Ctrl* This, BOOL isVisible);
+    HRESULT (STDMETHODCALLTYPE *get_Bounds)(WV2Ctrl* This, RECT* bounds);
+    HRESULT (STDMETHODCALLTYPE *put_Bounds)(WV2Ctrl* This, RECT bounds);
+    HRESULT (STDMETHODCALLTYPE *get_ZoomFactor)(WV2Ctrl* This, double* zoomFactor);
+    HRESULT (STDMETHODCALLTYPE *put_ZoomFactor)(WV2Ctrl* This, double zoomFactor);
+    HRESULT (STDMETHODCALLTYPE *add_ZoomFactorChanged)(WV2Ctrl* This, void* handler, EventRegistrationToken* token);
+    HRESULT (STDMETHODCALLTYPE *remove_ZoomFactorChanged)(WV2Ctrl* This, EventRegistrationToken token);
+    HRESULT (STDMETHODCALLTYPE *SetBoundsAndZoomFactor)(WV2Ctrl* This, RECT bounds, double zoomFactor);
+    HRESULT (STDMETHODCALLTYPE *MoveFocus)(WV2Ctrl* This, int reason);
+    HRESULT (STDMETHODCALLTYPE *add_MoveFocusRequested)(WV2Ctrl* This, void* handler, EventRegistrationToken* token);
+    HRESULT (STDMETHODCALLTYPE *remove_MoveFocusRequested)(WV2Ctrl* This, EventRegistrationToken token);
+    HRESULT (STDMETHODCALLTYPE *add_GotFocus)(WV2Ctrl* This, void* handler, EventRegistrationToken* token);
+    HRESULT (STDMETHODCALLTYPE *remove_GotFocus)(WV2Ctrl* This, EventRegistrationToken token);
+    HRESULT (STDMETHODCALLTYPE *add_LostFocus)(WV2Ctrl* This, void* handler, EventRegistrationToken* token);
+    HRESULT (STDMETHODCALLTYPE *remove_LostFocus)(WV2Ctrl* This, EventRegistrationToken token);
+    HRESULT (STDMETHODCALLTYPE *add_AcceleratorKeyPressed)(WV2Ctrl* This, void* handler, EventRegistrationToken* token);
+    HRESULT (STDMETHODCALLTYPE *remove_AcceleratorKeyPressed)(WV2Ctrl* This, EventRegistrationToken token);
+    HRESULT (STDMETHODCALLTYPE *get_ParentWindow)(WV2Ctrl* This, HWND* parentWindow);
+    HRESULT (STDMETHODCALLTYPE *put_ParentWindow)(WV2Ctrl* This, HWND parentWindow);
+    HRESULT (STDMETHODCALLTYPE *NotifyParentWindowPositionChanged)(WV2Ctrl* This);
+    HRESULT (STDMETHODCALLTYPE *Close)(WV2Ctrl* This);
+    HRESULT (STDMETHODCALLTYPE *get_CoreWebView2)(WV2Ctrl* This, WV2View** coreWebView2);
+};
+struct WV2Ctrl {
+    const WV2CtrlVtbl* lpVtbl;
 };
 
-struct ICoreWebView2Controller2 : public ICoreWebView2Controller {
-    virtual HRESULT STDMETHODCALLTYPE get_DefaultBackgroundColor(COREWEBVIEW2_COLOR* backgroundColor) = 0;
-    virtual HRESULT STDMETHODCALLTYPE put_DefaultBackgroundColor(COREWEBVIEW2_COLOR backgroundColor) = 0;
+struct WV2Ctrl2Vtbl {
+    WV2CtrlVtbl base;
+    HRESULT (STDMETHODCALLTYPE *get_DefaultBackgroundColor)(WV2Ctrl2* This, COREWEBVIEW2_COLOR* color);
+    HRESULT (STDMETHODCALLTYPE *put_DefaultBackgroundColor)(WV2Ctrl2* This, COREWEBVIEW2_COLOR color);
+};
+struct WV2Ctrl2 {
+    const WV2Ctrl2Vtbl* lpVtbl;
 };
 
-struct ICoreWebView2Environment : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE CreateCoreWebView2Controller(
-        HWND parentWindow,
-        ICoreWebView2CreateCoreWebView2ControllerCompletedHandler* handler) = 0;
-    virtual HRESULT STDMETHODCALLTYPE CreateWebResourceResponse(
-        IUnknown* content, int statusCode, LPCWSTR reasonPhrase, LPCWSTR headers, IUnknown** response) = 0;
-    virtual HRESULT STDMETHODCALLTYPE get_BrowserVersionString(LPWSTR* versionInfo) = 0;
-    virtual HRESULT STDMETHODCALLTYPE add_NewBrowserVersionAvailable(IUnknown* handler, EventRegistrationToken* token) = 0;
-    virtual HRESULT STDMETHODCALLTYPE remove_NewBrowserVersionAvailable(EventRegistrationToken token) = 0;
+struct WV2EnvVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(WV2Env* This, const IID* riid, void** ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(WV2Env* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(WV2Env* This);
+    HRESULT (STDMETHODCALLTYPE *CreateCoreWebView2Controller)(WV2Env* This, HWND parentWindow, WV2CtrlHandler* handler);
+    HRESULT (STDMETHODCALLTYPE *CreateWebResourceResponse)(WV2Env* This, void* content, int statusCode, LPCWSTR reasonPhrase, LPCWSTR headers, void** response);
+    HRESULT (STDMETHODCALLTYPE *get_BrowserVersionString)(WV2Env* This, LPWSTR* versionInfo);
+    HRESULT (STDMETHODCALLTYPE *add_NewBrowserVersionAvailable)(WV2Env* This, void* handler, EventRegistrationToken* token);
+    HRESULT (STDMETHODCALLTYPE *remove_NewBrowserVersionAvailable)(WV2Env* This, EventRegistrationToken token);
+};
+struct WV2Env {
+    const WV2EnvVtbl* lpVtbl;
 };
 
-struct ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Environment* createdEnvironment) = 0;
+struct WV2EnvHandlerVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(WV2EnvHandler* This, const IID* riid, void** ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(WV2EnvHandler* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(WV2EnvHandler* This);
+    HRESULT (STDMETHODCALLTYPE *Invoke)(WV2EnvHandler* This, HRESULT errorCode, WV2Env* createdEnvironment);
+};
+struct WV2EnvHandler {
+    const WV2EnvHandlerVtbl* lpVtbl;
+    LONG refCount;
+    HWND hwnd;
 };
 
-struct ICoreWebView2CreateCoreWebView2ControllerCompletedHandler : public IUnknown {
-    virtual HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Controller* createdController) = 0;
+struct WV2CtrlHandlerVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(WV2CtrlHandler* This, const IID* riid, void** ppv);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(WV2CtrlHandler* This);
+    ULONG   (STDMETHODCALLTYPE *Release)(WV2CtrlHandler* This);
+    HRESULT (STDMETHODCALLTYPE *Invoke)(WV2CtrlHandler* This, HRESULT errorCode, WV2Ctrl* createdController);
+};
+struct WV2CtrlHandler {
+    const WV2CtrlHandlerVtbl* lpVtbl;
+    LONG refCount;
+    HWND hwnd;
 };
 
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateWebViewEnvironmentWithOptionsInternal)(
     bool checkRunningInstance,
     int runtimeType,
     PCWSTR userDataFolder,
-    IUnknown* environmentOptions,
-    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* environmentCreatedHandler);
+    void* environmentOptions,
+    WV2EnvHandler* environmentCreatedHandler);
 
 typedef HRESULT (STDMETHODCALLTYPE *PFN_CreateCoreWebView2EnvironmentWithOptions)(
     PCWSTR browserExecutableFolder,
     PCWSTR userDataFolder,
-    IUnknown* environmentOptions,
-    ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler* environmentCreatedHandler);
+    void* environmentOptions,
+    WV2EnvHandler* environmentCreatedHandler);
 
 typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
 
@@ -184,14 +231,64 @@ static HWND g_hwndPhoenix = NULL;
 static bool g_fClosingFromDaemon = false;
 static HANDLE g_hUiThread = NULL;
 
-static ICoreWebView2Controller* g_pController = NULL;
-static ICoreWebView2* g_pWebView = NULL;
-static ICoreWebView2Environment* g_pEnvironment = NULL;
-static IUnknown* g_pEnvHandler = NULL;
-static IUnknown* g_pCtrlHandler = NULL;
+static WV2Ctrl* g_pController = NULL;
+static WV2View* g_pWebView = NULL;
+static WV2Env* g_pEnvironment = NULL;
+static WV2EnvHandler* g_pEnvHandler = NULL;
+static WV2CtrlHandler* g_pCtrlHandler = NULL;
 static HMODULE g_hWebViewDll = NULL;
 static std::string g_strLaunchUrl;
+static std::wstring g_wstrUserDataDir;
 static PhoenixFallbackBrowserFn g_pFallbackFn = NULL;
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = NULL;
+
+static LONG WINAPI PhoenixCrashLogger(EXCEPTION_POINTERS* ep)
+{
+    if (ep && ep->ExceptionRecord) {
+        EXCEPTION_RECORD* er = ep->ExceptionRecord;
+        CONTEXT* ctx = ep->ContextRecord;
+        char modName[MAX_PATH] = "unknown";
+        if (HMODULE hKernel = GetModuleHandleA("kernel32.dll")) {
+            typedef BOOL (WINAPI *PFN_GetModuleHandleExA)(DWORD, LPCSTR, HMODULE*);
+            PFN_GetModuleHandleExA fnMod = reinterpret_cast<PFN_GetModuleHandleExA>(
+                GetProcAddress(hKernel, "GetModuleHandleExA"));
+            HMODULE hMod = NULL;
+            // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (0x4) | UNCHANGED_REFCOUNT (0x2)
+            if (fnMod && fnMod(0x00000006, reinterpret_cast<LPCSTR>(er->ExceptionAddress), &hMod) && hMod) {
+                GetModuleFileNameA(hMod, modName, MAX_PATH);
+            }
+        }
+        unsigned long op = (er->NumberParameters >= 1) ? static_cast<unsigned long>(er->ExceptionInformation[0]) : 99UL;
+        void* target = (er->NumberParameters >= 2) ? reinterpret_cast<void*>(static_cast<uintptr_t>(er->ExceptionInformation[1])) : NULL;
+        printf("PhoenixWin32: CRASH code=0x%08lx rip=%p exeBase=%p op=%lu target=%p mod=%s\n",
+               static_cast<unsigned long>(er->ExceptionCode),
+               er->ExceptionAddress,
+               static_cast<void*>(GetModuleHandleW(NULL)),
+               op,
+               target,
+               modName);
+#if defined(_M_X64) || defined(__x86_64__)
+        if (ctx) {
+            printf("PhoenixWin32: REGS rax=%p rcx=%p rdx=%p r8=%p r9=%p rsp=%p\n",
+                   reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->Rax)),
+                   reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->Rcx)),
+                   reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->Rdx)),
+                   reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->R8)),
+                   reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->R9)),
+                   reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->Rsp)));
+        }
+#endif
+    }
+    if (g_prevFilter) {
+        return g_prevFilter(ep);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static bool EqualIidPtr(const IID* a, const IID* b)
+{
+    return (a != NULL && b != NULL && std::memcmp(a, b, sizeof(IID)) == 0);
+}
 
 static std::wstring Utf8ToWide(const std::string& utf8)
 {
@@ -207,6 +304,16 @@ static std::wstring Utf8ToWide(const std::string& utf8)
     std::vector<wchar_t> buf(static_cast<size_t>(len));
     MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, &buf[0], len);
     return std::wstring(&buf[0]);
+}
+
+static std::wstring GetExeDirectoryW()
+{
+    wchar_t buf[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameW(NULL, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return std::wstring();
+    std::wstring path(buf, n);
+    size_t pos = path.find_last_of(L"\\/");
+    return (pos == std::wstring::npos) ? std::wstring() : path.substr(0, pos);
 }
 
 static bool FileExistsW(const std::wstring& path)
@@ -255,7 +362,6 @@ static std::wstring MakeEmbeddedDllPath(const std::wstring& baseDir)
 
 static std::wstring FindEmbeddedWebViewDll()
 {
-    // Evergreen WebView2 Runtime GUID (pre-installed on Windows 10/11)
     static const wchar_t* kClientGuids[] = {
         L"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}", // Evergreen WebView2 Runtime
         L"{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}", // Microsoft Edge Stable
@@ -324,7 +430,7 @@ static void ResizeWebViewToClient(HWND hwnd)
     if (!g_pController || !hwnd) return;
     RECT rc;
     if (GetClientRect(hwnd, &rc)) {
-        g_pController->put_Bounds(rc);
+        g_pController->lpVtbl->put_Bounds(g_pController, rc);
     }
 }
 
@@ -336,7 +442,6 @@ static void EnableDarkTitleBar(HWND hwnd)
         GetProcAddress(hDwm, "DwmSetWindowAttribute"));
     if (fn) {
         BOOL useDark = TRUE;
-        // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Windows 10 20H1+ / Windows 11), 19 (earlier 10)
         if (FAILED(fn(hwnd, 20, &useDark, sizeof(useDark)))) {
             fn(hwnd, 19, &useDark, sizeof(useDark));
         }
@@ -345,180 +450,172 @@ static void EnableDarkTitleBar(HWND hwnd)
 }
 
 // ---------------------------------------------------------------------------
-// COM Completion Handlers (zero external WRL/WIL dependencies)
+// Explicit C-style COM Completion Handlers (zero C++ vtable ambiguity)
 // ---------------------------------------------------------------------------
 
-class ControllerCompletedHandler : public ICoreWebView2CreateCoreWebView2ControllerCompletedHandler {
-public:
-    explicit ControllerCompletedHandler(HWND hwnd) : m_ref(1), m_hwnd(hwnd) {}
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) {
-        if (!ppv) return E_POINTER;
-        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, kIID_CtrlCompleted)) {
-            *ppv = static_cast<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = NULL;
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() {
-        return static_cast<ULONG>(InterlockedIncrement(&m_ref));
-    }
-
-    ULONG STDMETHODCALLTYPE Release() {
-        ULONG r = static_cast<ULONG>(InterlockedDecrement(&m_ref));
-        if (r == 0) delete this;
-        return r;
-    }
-
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Controller* createdController) {
-        printf("PhoenixWin32: ControllerCompleted hr=0x%08lx ctrl=%p\n",
-               static_cast<unsigned long>(errorCode), static_cast<void*>(createdController));
-        if (FAILED(errorCode) || !createdController) {
-            PostMessageW(m_hwnd, WM_PHOENIX_FALLBACK, 0, 0);
-            return S_OK;
-        }
-
-        g_pController = createdController;
-        g_pController->AddRef();
-
-        // Set dark #0b0d0e default background via ICoreWebView2Controller2 (zero white flash)
-        ICoreWebView2Controller2* ctrl2 = NULL;
-        if (SUCCEEDED(g_pController->QueryInterface(kIID_Controller2, reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
-            COREWEBVIEW2_COLOR darkBg;
-            darkBg.A = 255;
-            darkBg.R = 11;
-            darkBg.G = 13;
-            darkBg.B = 14;
-            ctrl2->put_DefaultBackgroundColor(darkBg);
-            ctrl2->Release();
-        }
-
-        if (SUCCEEDED(g_pController->get_CoreWebView2(&g_pWebView)) && g_pWebView) {
-            ICoreWebView2Settings* settings = NULL;
-            if (SUCCEEDED(g_pWebView->get_Settings(&settings)) && settings) {
-                settings->put_IsScriptEnabled(TRUE);
-                settings->put_AreDefaultScriptDialogsEnabled(TRUE);
-                settings->put_IsStatusBarEnabled(FALSE);
-                settings->put_AreDefaultContextMenusEnabled(TRUE);
-                settings->put_IsZoomControlEnabled(TRUE);
-                settings->Release();
-            }
-
-            ResizeWebViewToClient(m_hwnd);
-            g_pController->put_IsVisible(TRUE);
-
-            std::wstring urlW = Utf8ToWide(g_strLaunchUrl);
-            HRESULT navHr = g_pWebView->Navigate(urlW.c_str());
-            printf("PhoenixWin32: Navigate hr=0x%08lx\n", static_cast<unsigned long>(navHr));
-        } else {
-            printf("PhoenixWin32: get_CoreWebView2 failed\n");
-            PostMessageW(m_hwnd, WM_PHOENIX_FALLBACK, 0, 0);
-        }
-
+static HRESULT STDMETHODCALLTYPE CtrlHandler_QI(WV2CtrlHandler* This, const IID* riid, void** ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (EqualIidPtr(riid, &kIID_IUnknown) || EqualIidPtr(riid, &kIID_CtrlCompleted)) {
+        *ppv = This;
+        InterlockedIncrement(&This->refCount);
         return S_OK;
     }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
 
-private:
-    LONG m_ref;
-    HWND m_hwnd;
-};
+static ULONG STDMETHODCALLTYPE CtrlHandler_AddRef(WV2CtrlHandler* This)
+{
+    return static_cast<ULONG>(InterlockedIncrement(&This->refCount));
+}
 
-class EnvironmentCompletedHandler : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
-public:
-    explicit EnvironmentCompletedHandler(HWND hwnd) : m_ref(1), m_hwnd(hwnd) {}
+static ULONG STDMETHODCALLTYPE CtrlHandler_Release(WV2CtrlHandler* This)
+{
+    ULONG r = static_cast<ULONG>(InterlockedDecrement(&This->refCount));
+    if (r == 0) delete This;
+    return r;
+}
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) {
-        if (!ppv) return E_POINTER;
-        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, kIID_EnvCompleted)) {
-            *ppv = static_cast<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppv = NULL;
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() {
-        return static_cast<ULONG>(InterlockedIncrement(&m_ref));
-    }
-
-    ULONG STDMETHODCALLTYPE Release() {
-        ULONG r = static_cast<ULONG>(InterlockedDecrement(&m_ref));
-        if (r == 0) delete this;
-        return r;
-    }
-
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Environment* createdEnvironment) {
-        printf("PhoenixWin32: EnvironmentCompleted hr=0x%08lx env=%p\n",
-               static_cast<unsigned long>(errorCode), static_cast<void*>(createdEnvironment));
-        if (FAILED(errorCode) || !createdEnvironment) {
-            PostMessageW(m_hwnd, WM_PHOENIX_FALLBACK, 0, 0);
-            return S_OK;
-        }
-
-        g_pEnvironment = createdEnvironment;
-        g_pEnvironment->AddRef();
-
-        ControllerCompletedHandler* ctrlHandler = new ControllerCompletedHandler(m_hwnd);
-        if (g_pCtrlHandler) g_pCtrlHandler->Release();
-        g_pCtrlHandler = ctrlHandler; // Keep alive until window cleanup
-
-        HRESULT hr = createdEnvironment->CreateCoreWebView2Controller(m_hwnd, ctrlHandler);
-        printf("PhoenixWin32: CreateCoreWebView2Controller hr=0x%08lx\n", static_cast<unsigned long>(hr));
-        if (FAILED(hr)) {
-            PostMessageW(m_hwnd, WM_PHOENIX_FALLBACK, 0, 0);
-        }
+static HRESULT STDMETHODCALLTYPE CtrlHandler_Invoke(WV2CtrlHandler* This, HRESULT errorCode, WV2Ctrl* createdController)
+{
+    printf("PhoenixWin32: Step 4 CtrlCompleted hr=0x%08lx ctrl=%p\n",
+           static_cast<unsigned long>(errorCode), static_cast<void*>(createdController));
+    if (FAILED(errorCode) || !createdController) {
+        PostMessageW(This->hwnd, WM_PHOENIX_FALLBACK, 0, 0);
         return S_OK;
     }
+    g_pController = createdController;
+    g_pController->lpVtbl->AddRef(g_pController);
+    PostMessageW(This->hwnd, WM_PHOENIX_SETUP_VIEW, 0, 0);
+    return S_OK;
+}
 
-private:
-    LONG m_ref;
-    HWND m_hwnd;
+static const WV2CtrlHandlerVtbl kCtrlHandlerVtbl = {
+    &CtrlHandler_QI,
+    &CtrlHandler_AddRef,
+    &CtrlHandler_Release,
+    &CtrlHandler_Invoke
 };
+
+static WV2CtrlHandler* CreateCtrlHandler(HWND hwnd)
+{
+    WV2CtrlHandler* obj = new WV2CtrlHandler();
+    obj->lpVtbl = &kCtrlHandlerVtbl;
+    obj->refCount = 1;
+    obj->hwnd = hwnd;
+    return obj;
+}
+
+static HRESULT STDMETHODCALLTYPE EnvHandler_QI(WV2EnvHandler* This, const IID* riid, void** ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (EqualIidPtr(riid, &kIID_IUnknown) || EqualIidPtr(riid, &kIID_EnvCompleted)) {
+        *ppv = This;
+        InterlockedIncrement(&This->refCount);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE EnvHandler_AddRef(WV2EnvHandler* This)
+{
+    return static_cast<ULONG>(InterlockedIncrement(&This->refCount));
+}
+
+static ULONG STDMETHODCALLTYPE EnvHandler_Release(WV2EnvHandler* This)
+{
+    ULONG r = static_cast<ULONG>(InterlockedDecrement(&This->refCount));
+    if (r == 0) delete This;
+    return r;
+}
+
+static HRESULT STDMETHODCALLTYPE EnvHandler_Invoke(WV2EnvHandler* This, HRESULT errorCode, WV2Env* createdEnvironment)
+{
+    printf("PhoenixWin32: Step 2 EnvCompleted hr=0x%08lx env=%p vtbl=%p\n",
+           static_cast<unsigned long>(errorCode),
+           static_cast<void*>(createdEnvironment),
+           createdEnvironment ? static_cast<const void*>(createdEnvironment->lpVtbl) : NULL);
+    if (FAILED(errorCode) || !createdEnvironment) {
+        PostMessageW(This->hwnd, WM_PHOENIX_FALLBACK, 0, 0);
+        return S_OK;
+    }
+    g_pEnvironment = createdEnvironment;
+    printf("PhoenixWin32: Step 2a calling env->AddRef fn=%p\n",
+           reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(g_pEnvironment->lpVtbl->AddRef)));
+    g_pEnvironment->lpVtbl->AddRef(g_pEnvironment);
+    printf("PhoenixWin32: Step 2b env->AddRef OK, posting CREATE_CTRL\n");
+    PostMessageW(This->hwnd, WM_PHOENIX_CREATE_CTRL, 0, 0);
+    return S_OK;
+}
+
+static const WV2EnvHandlerVtbl kEnvHandlerVtbl = {
+    &EnvHandler_QI,
+    &EnvHandler_AddRef,
+    &EnvHandler_Release,
+    &EnvHandler_Invoke
+};
+
+static WV2EnvHandler* CreateEnvHandler(HWND hwnd)
+{
+    WV2EnvHandler* obj = new WV2EnvHandler();
+    obj->lpVtbl = &kEnvHandlerVtbl;
+    obj->refCount = 1;
+    obj->hwnd = hwnd;
+    return obj;
+}
+
+// ---------------------------------------------------------------------------
+// Staged WebView2 lifecycle (each stage runs cleanly on active message pump)
+// ---------------------------------------------------------------------------
 
 static bool InitWebView2(HWND hwnd, const std::wstring& userDataDirW)
 {
     CreateDirectoryW(userDataDirW.c_str(), NULL);
 
-    EnvironmentCompletedHandler* envHandler = new EnvironmentCompletedHandler(hwnd);
-    if (g_pEnvHandler) g_pEnvHandler->Release();
-    g_pEnvHandler = envHandler; // Keep alive until window cleanup (never premature Release)
+    WV2EnvHandler* envHandler = CreateEnvHandler(hwnd);
+    if (g_pEnvHandler) g_pEnvHandler->lpVtbl->Release(g_pEnvHandler);
+    g_pEnvHandler = envHandler;
 
     HRESULT hr = E_FAIL;
 
     // 1. Try optional WebView2Loader.dll beside executable if present
-    HMODULE hLoader = LoadLibraryW(L"WebView2Loader.dll");
-    if (hLoader) {
-        PFN_CreateCoreWebView2EnvironmentWithOptions fn =
-            reinterpret_cast<PFN_CreateCoreWebView2EnvironmentWithOptions>(
-                GetProcAddress(hLoader, "CreateCoreWebView2EnvironmentWithOptions"));
-        if (fn) {
-            hr = fn(NULL, userDataDirW.c_str(), NULL, envHandler);
-            printf("PhoenixWin32: WebView2Loader hr=0x%08lx\n", static_cast<unsigned long>(hr));
-            if (SUCCEEDED(hr)) {
-                g_hWebViewDll = hLoader;
-                return true;
+    std::wstring exeDir = GetExeDirectoryW();
+    std::wstring loaderPath = exeDir.empty() ? L"WebView2Loader.dll" : (exeDir + L"\\WebView2Loader.dll");
+    if (FileExistsW(loaderPath)) {
+        HMODULE hLoader = LoadLibraryW(loaderPath.c_str());
+        if (hLoader) {
+            PFN_CreateCoreWebView2EnvironmentWithOptions fn =
+                reinterpret_cast<PFN_CreateCoreWebView2EnvironmentWithOptions>(
+                    GetProcAddress(hLoader, "CreateCoreWebView2EnvironmentWithOptions"));
+            if (fn) {
+                printf("PhoenixWin32: Step 1 calling WebView2Loader\n");
+                hr = fn(NULL, userDataDirW.c_str(), NULL, envHandler);
+                printf("PhoenixWin32: Step 1 WebView2Loader returned hr=0x%08lx\n", static_cast<unsigned long>(hr));
+                if (SUCCEEDED(hr)) {
+                    g_hWebViewDll = hLoader;
+                    return true;
+                }
             }
+            // Do not unload if it partially initialized
+            g_hWebViewDll = hLoader;
         }
-        FreeLibrary(hLoader);
     }
 
     // 2. Built-in zero-DLL loader: load EmbeddedBrowserWebView.dll from Windows' WebView2 Runtime
     std::wstring dllPath = FindEmbeddedWebViewDll();
     if (!dllPath.empty()) {
-        printf("PhoenixWin32: Found EmbeddedBrowserWebView.dll\n");
+        printf("PhoenixWin32: Step 1 found EmbeddedBrowserWebView.dll\n");
         HMODULE hEmbedded = LoadLibraryW(dllPath.c_str());
         if (hEmbedded) {
             PFN_CreateWebViewEnvironmentWithOptionsInternal fn =
                 reinterpret_cast<PFN_CreateWebViewEnvironmentWithOptionsInternal>(
                     GetProcAddress(hEmbedded, "CreateWebViewEnvironmentWithOptionsInternal"));
             if (fn) {
-                // runtimeType = 0 (installed Evergreen WebView2 Runtime)
+                printf("PhoenixWin32: Step 1 calling CreateWebViewEnvironmentWithOptionsInternal\n");
                 hr = fn(true, 0, userDataDirW.c_str(), NULL, envHandler);
-                printf("PhoenixWin32: CreateWebViewEnvironmentWithOptionsInternal hr=0x%08lx\n",
+                printf("PhoenixWin32: Step 1 CreateWebViewEnvironmentWithOptionsInternal returned hr=0x%08lx\n",
                        static_cast<unsigned long>(hr));
                 if (SUCCEEDED(hr)) {
                     g_hWebViewDll = hEmbedded;
@@ -527,39 +624,104 @@ static bool InitWebView2(HWND hwnd, const std::wstring& userDataDirW)
             } else {
                 printf("PhoenixWin32: Export CreateWebViewEnvironmentWithOptionsInternal missing\n");
             }
-            // Do NOT FreeLibrary(hEmbedded) — WebView2 runtime DLL must remain mapped until process exit
             g_hWebViewDll = hEmbedded;
         } else {
             printf("PhoenixWin32: LoadLibraryW failed err=%lu\n", static_cast<unsigned long>(GetLastError()));
         }
     } else {
-        printf("PhoenixWin32: EmbeddedBrowserWebView.dll not found in registry or default paths\n");
+        printf("PhoenixWin32: EmbeddedBrowserWebView.dll not found\n");
     }
 
     return false;
 }
 
+static void BeginCreateController(HWND hwnd)
+{
+    if (!g_pEnvironment) {
+        PostMessageW(hwnd, WM_PHOENIX_FALLBACK, 0, 0);
+        return;
+    }
+
+    WV2CtrlHandler* ctrlHandler = CreateCtrlHandler(hwnd);
+    if (g_pCtrlHandler) g_pCtrlHandler->lpVtbl->Release(g_pCtrlHandler);
+    g_pCtrlHandler = ctrlHandler;
+
+    printf("PhoenixWin32: Step 3 calling CreateCoreWebView2Controller fn=%p hwnd=%p handler=%p\n",
+           reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(g_pEnvironment->lpVtbl->CreateCoreWebView2Controller)),
+           static_cast<void*>(hwnd),
+           static_cast<void*>(ctrlHandler));
+    HRESULT hr = g_pEnvironment->lpVtbl->CreateCoreWebView2Controller(g_pEnvironment, hwnd, ctrlHandler);
+    printf("PhoenixWin32: Step 3 CreateCoreWebView2Controller returned hr=0x%08lx\n", static_cast<unsigned long>(hr));
+    if (FAILED(hr)) {
+        PostMessageW(hwnd, WM_PHOENIX_FALLBACK, 0, 0);
+    }
+}
+
+static void CompleteWebViewSetup(HWND hwnd)
+{
+    if (!g_pController) {
+        PostMessageW(hwnd, WM_PHOENIX_FALLBACK, 0, 0);
+        return;
+    }
+
+    printf("PhoenixWin32: Step 5 SetupView starting\n");
+
+    // Set dark #0b0d0e default background via ICoreWebView2Controller2 (zero white flash)
+    WV2Ctrl2* ctrl2 = NULL;
+    if (SUCCEEDED(g_pController->lpVtbl->QueryInterface(g_pController, &kIID_Controller2, reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
+        COREWEBVIEW2_COLOR darkBg;
+        darkBg.A = 255;
+        darkBg.R = 11;
+        darkBg.G = 13;
+        darkBg.B = 14;
+        ctrl2->lpVtbl->put_DefaultBackgroundColor(ctrl2, darkBg);
+        ctrl2->lpVtbl->base.Release(reinterpret_cast<WV2Ctrl*>(ctrl2));
+    }
+
+    if (SUCCEEDED(g_pController->lpVtbl->get_CoreWebView2(g_pController, &g_pWebView)) && g_pWebView) {
+        WV2Settings* settings = NULL;
+        if (SUCCEEDED(g_pWebView->lpVtbl->get_Settings(g_pWebView, &settings)) && settings) {
+            settings->lpVtbl->put_IsScriptEnabled(settings, TRUE);
+            settings->lpVtbl->put_AreDefaultScriptDialogsEnabled(settings, TRUE);
+            settings->lpVtbl->put_IsStatusBarEnabled(settings, FALSE);
+            settings->lpVtbl->put_AreDefaultContextMenusEnabled(settings, TRUE);
+            settings->lpVtbl->put_IsZoomControlEnabled(settings, TRUE);
+            settings->lpVtbl->Release(settings);
+        }
+
+        ResizeWebViewToClient(hwnd);
+        g_pController->lpVtbl->put_IsVisible(g_pController, TRUE);
+
+        std::wstring urlW = Utf8ToWide(g_strLaunchUrl);
+        HRESULT navHr = g_pWebView->lpVtbl->Navigate(g_pWebView, urlW.c_str());
+        printf("PhoenixWin32: Step 6 Navigate hr=0x%08lx\n", static_cast<unsigned long>(navHr));
+    } else {
+        printf("PhoenixWin32: Step 5 get_CoreWebView2 failed\n");
+        PostMessageW(hwnd, WM_PHOENIX_FALLBACK, 0, 0);
+    }
+}
+
 static void CleanupWebViewObjects()
 {
     if (g_pWebView) {
-        g_pWebView->Release();
+        g_pWebView->lpVtbl->Release(g_pWebView);
         g_pWebView = NULL;
     }
     if (g_pController) {
-        g_pController->Close();
-        g_pController->Release();
+        g_pController->lpVtbl->Close(g_pController);
+        g_pController->lpVtbl->Release(g_pController);
         g_pController = NULL;
     }
     if (g_pEnvironment) {
-        g_pEnvironment->Release();
+        g_pEnvironment->lpVtbl->Release(g_pEnvironment);
         g_pEnvironment = NULL;
     }
     if (g_pCtrlHandler) {
-        g_pCtrlHandler->Release();
+        g_pCtrlHandler->lpVtbl->Release(g_pCtrlHandler);
         g_pCtrlHandler = NULL;
     }
     if (g_pEnvHandler) {
-        g_pEnvHandler->Release();
+        g_pEnvHandler->lpVtbl->Release(g_pEnvHandler);
         g_pEnvHandler = NULL;
     }
 }
@@ -567,6 +729,20 @@ static void CleanupWebViewObjects()
 static LRESULT CALLBACK PhoenixWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
+        case WM_PHOENIX_INIT_WV2:
+            if (!InitWebView2(hwnd, g_wstrUserDataDir)) {
+                PostMessageW(hwnd, WM_PHOENIX_FALLBACK, 0, 0);
+            }
+            return 0;
+
+        case WM_PHOENIX_CREATE_CTRL:
+            BeginCreateController(hwnd);
+            return 0;
+
+        case WM_PHOENIX_SETUP_VIEW:
+            CompleteWebViewSetup(hwnd);
+            return 0;
+
         case WM_SIZE:
             ResizeWebViewToClient(hwnd);
             return 0;
@@ -574,7 +750,7 @@ static LRESULT CALLBACK PhoenixWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_MOVE:
         case WM_MOVING:
             if (g_pController) {
-                g_pController->NotifyParentWindowPositionChanged();
+                g_pController->lpVtbl->NotifyParentWindowPositionChanged(g_pController);
             }
             return DefWindowProcW(hwnd, msg, wParam, lParam);
 
@@ -594,7 +770,6 @@ static LRESULT CALLBACK PhoenixWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
 
         case WM_PHOENIX_FALLBACK:
-            // WebView2 failed to initialize — close native window and fall back to system browser
             g_fClosingFromDaemon = true;
             CleanupWebViewObjects();
             DestroyWindow(hwnd);
@@ -625,14 +800,20 @@ static LRESULT CALLBACK PhoenixWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 static DWORD WINAPI PhoenixWin32ThreadProc(LPVOID lpParam)
 {
+    g_prevFilter = SetUnhandledExceptionFilter(PhoenixCrashLogger);
+
     PhoenixWindowParams* params = static_cast<PhoenixWindowParams*>(lpParam);
     g_strLaunchUrl = params->url;
-    std::wstring userDataDirW = Utf8ToWide(params->userDataDir);
+    g_wstrUserDataDir = Utf8ToWide(params->userDataDir);
     g_pFallbackFn = params->fallbackFn;
     delete params;
 
-    // Enable crisp HiDPI scaling on Windows 10/11 displays
-    SetProcessDPIAware();
+    // Enable crisp HiDPI scaling on Windows Vista+/10/11 displays (dynamic lookup since compat.h sets _WIN32_WINNT=0x0501)
+    if (HMODULE hUser32 = GetModuleHandleA("user32.dll")) {
+        typedef BOOL (WINAPI *PFN_SetProcessDPIAware)(void);
+        PFN_SetProcessDPIAware fnDpi = reinterpret_cast<PFN_SetProcessDPIAware>(GetProcAddress(hUser32, "SetProcessDPIAware"));
+        if (fnDpi) fnDpi();
+    }
 
     HRESULT hrCo = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     HINSTANCE hInst = GetModuleHandleW(NULL);
@@ -704,17 +885,13 @@ static DWORD WINAPI PhoenixWin32ThreadProc(LPVOID lpParam)
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
 
-    if (!InitWebView2(hwnd, userDataDirW)) {
-        // WebView2 Runtime not installed on this PC — gracefully fall back to default browser
-        g_fClosingFromDaemon = true;
-        DestroyWindow(hwnd);
-        if (g_pFallbackFn) g_pFallbackFn(g_strLaunchUrl);
-    } else {
-        MSG msg;
-        while (GetMessageW(&msg, NULL, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    // Kick off WebView2 ONLY after GetMessageW is actively running
+    PostMessageW(hwnd, WM_PHOENIX_INIT_WV2, 0, 0);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
     CleanupWebViewObjects();
