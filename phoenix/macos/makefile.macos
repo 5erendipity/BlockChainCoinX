@@ -1,0 +1,111 @@
+# Additive macOS headless daemon Makefile for PhoeniX (arm64 Apple Silicon & x86_64 Intel)
+# Invoke from src/: make -f ../phoenix/macos/makefile.macos DEPS_PREFIX=/path/to/deps ARCH=arm64
+
+CXX ?= clang++
+DEPS_PREFIX ?= $(CURDIR)/../phoenix/macos/deps
+ARCH ?= $(shell uname -m)
+
+OPENSSL_INCLUDE_PATH ?= $(DEPS_PREFIX)/openssl-1.0.2u/include
+OPENSSL_LIB_PATH     ?= $(DEPS_PREFIX)/openssl-1.0.2u/lib
+BOOST_INCLUDE_PATH   ?= $(DEPS_PREFIX)/boost-1.65.1/include
+BOOST_LIB_PATH       ?= $(DEPS_PREFIX)/boost-1.65.1/lib
+BDB_INCLUDE_PATH     ?= $(DEPS_PREFIX)/db-4.8/include
+BDB_LIB_PATH         ?= $(DEPS_PREFIX)/db-4.8/lib
+
+DEFS = -DMAC_OSX -DMSG_NOSIGNAL=0 -DBOOST_SPIRIT_THREADSAFE -D_FILE_OFFSET_BITS=64
+DEFS += -I"$(CURDIR)" -I"$(CURDIR)/obj" -I"$(OPENSSL_INCLUDE_PATH)" -I"$(BOOST_INCLUDE_PATH)" -I"$(BDB_INCLUDE_PATH)"
+DEFS += -I"$(CURDIR)/leveldb/include" -I"$(CURDIR)/leveldb/helpers"
+
+ARCH_FLAGS = -arch $(ARCH) -mmacosx-version-min=11.0
+xCXXFLAGS = -O2 -std=gnu++11 $(ARCH_FLAGS) -Wall -Wextra -Wno-ignored-qualifiers -Wno-unused-parameter -Wno-deprecated-declarations -Wno-c++11-narrowing $(DEFS) $(CXXFLAGS)
+
+LIBS = -dead_strip \
+  "$(BDB_LIB_PATH)/libdb_cxx-4.8.a" \
+  "$(BOOST_LIB_PATH)/libboost_system.a" \
+  "$(BOOST_LIB_PATH)/libboost_filesystem.a" \
+  "$(BOOST_LIB_PATH)/libboost_program_options.a" \
+  "$(BOOST_LIB_PATH)/libboost_thread.a" \
+  "$(BOOST_LIB_PATH)/libboost_chrono.a" \
+  "$(OPENSSL_LIB_PATH)/libssl.a" \
+  "$(OPENSSL_LIB_PATH)/libcrypto.a" \
+  "$(CURDIR)/leveldb/libleveldb.a" \
+  "$(CURDIR)/leveldb/libmemenv.a" \
+  -lz -lpthread
+
+OBJS = \
+  obj/alert.o \
+  obj/version.o \
+  obj/checkpoints.o \
+  obj/netbase.o \
+  obj/addrman.o \
+  obj/crypter.o \
+  obj/key.o \
+  obj/db.o \
+  obj/init.o \
+  obj/irc.o \
+  obj/keystore.o \
+  obj/miner.o \
+  obj/main.o \
+  obj/net.o \
+  obj/smessage.o \
+  obj/rpcsmessage.o \
+  obj/protocol.o \
+  obj/bitcoinrpc.o \
+  obj/rpcdump.o \
+  obj/rpcnet.o \
+  obj/rpcmining.o \
+  obj/rpcwallet.o \
+  obj/rpcblockchain.o \
+  obj/rpcrawtransaction.o \
+  obj/script.o \
+  obj/sync.o \
+  obj/util.o \
+  obj/wallet.o \
+  obj/walletdb.o \
+  obj/noui.o \
+  obj/kernel.o \
+  obj/pbkdf2.o \
+  obj/scrypt.o \
+  obj/txdb-leveldb.o \
+  obj/zerocoin/Accumulator.o \
+  obj/zerocoin/AccumulatorProofOfKnowledge.o \
+  obj/zerocoin/Coin.o \
+  obj/zerocoin/CoinSpend.o \
+  obj/zerocoin/Commitment.o \
+  obj/zerocoin/ParamGeneration.o \
+  obj/zerocoin/Params.o \
+  obj/zerocoin/SerialNumberSignatureOfKnowledge.o \
+  obj/zerocoin/SpendMetaData.o \
+  obj/zerocoin/ZeroTest.o
+
+all: blockchaincoinxd
+
+leveldb/libleveldb.a:
+	@echo "Building LevelDB ($(ARCH))..."
+	cd leveldb && $(MAKE) clean >/dev/null 2>&1 || true
+	cd leveldb && CC="clang $(ARCH_FLAGS)" CXX="clang++ $(ARCH_FLAGS)" TARGET_OS=Darwin $(MAKE) libleveldb.a libmemenv.a
+
+obj/txdb-leveldb.o: leveldb/libleveldb.a
+
+obj/build.h: FORCE
+	@mkdir -p obj
+	/bin/sh ../share/genbuild.sh obj/build.h
+
+version.cpp: obj/build.h
+DEFS += -DHAVE_BUILD_INFO
+
+obj/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) -c $(xCXXFLAGS) -o $@ $<
+
+obj/zerocoin/%.o: zerocoin/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) -c $(xCXXFLAGS) -o $@ $<
+
+blockchaincoinxd: $(OBJS)
+	$(CXX) $(ARCH_FLAGS) -o $@ $^ $(LIBS)
+
+clean:
+	-rm -f blockchaincoinxd obj/*.o obj/zerocoin/*.o obj/build.h
+
+FORCE:
