@@ -13,6 +13,8 @@
 
 #ifdef WIN32
 
+#include "compat.h"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -24,8 +26,10 @@
 #include "phoenix_win32.h"
 #include "init.h"
 #include "sync.h"
+#include "util.h"
 
 #include <stdint.h>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -182,6 +186,9 @@ static HANDLE g_hUiThread = NULL;
 
 static ICoreWebView2Controller* g_pController = NULL;
 static ICoreWebView2* g_pWebView = NULL;
+static ICoreWebView2Environment* g_pEnvironment = NULL;
+static IUnknown* g_pEnvHandler = NULL;
+static IUnknown* g_pCtrlHandler = NULL;
 static HMODULE g_hWebViewDll = NULL;
 static std::string g_strLaunchUrl;
 static PhoenixFallbackBrowserFn g_pFallbackFn = NULL;
@@ -367,6 +374,8 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Controller* createdController) {
+        printf("PhoenixWin32: ControllerCompleted hr=0x%08lx ctrl=%p\n",
+               static_cast<unsigned long>(errorCode), static_cast<void*>(createdController));
         if (FAILED(errorCode) || !createdController) {
             PostMessageW(m_hwnd, WM_PHOENIX_FALLBACK, 0, 0);
             return S_OK;
@@ -402,8 +411,10 @@ public:
             g_pController->put_IsVisible(TRUE);
 
             std::wstring urlW = Utf8ToWide(g_strLaunchUrl);
-            g_pWebView->Navigate(urlW.c_str());
+            HRESULT navHr = g_pWebView->Navigate(urlW.c_str());
+            printf("PhoenixWin32: Navigate hr=0x%08lx\n", static_cast<unsigned long>(navHr));
         } else {
+            printf("PhoenixWin32: get_CoreWebView2 failed\n");
             PostMessageW(m_hwnd, WM_PHOENIX_FALLBACK, 0, 0);
         }
 
@@ -441,14 +452,22 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Environment* createdEnvironment) {
+        printf("PhoenixWin32: EnvironmentCompleted hr=0x%08lx env=%p\n",
+               static_cast<unsigned long>(errorCode), static_cast<void*>(createdEnvironment));
         if (FAILED(errorCode) || !createdEnvironment) {
             PostMessageW(m_hwnd, WM_PHOENIX_FALLBACK, 0, 0);
             return S_OK;
         }
 
+        g_pEnvironment = createdEnvironment;
+        g_pEnvironment->AddRef();
+
         ControllerCompletedHandler* ctrlHandler = new ControllerCompletedHandler(m_hwnd);
+        if (g_pCtrlHandler) g_pCtrlHandler->Release();
+        g_pCtrlHandler = ctrlHandler; // Keep alive until window cleanup
+
         HRESULT hr = createdEnvironment->CreateCoreWebView2Controller(m_hwnd, ctrlHandler);
-        ctrlHandler->Release();
+        printf("PhoenixWin32: CreateCoreWebView2Controller hr=0x%08lx\n", static_cast<unsigned long>(hr));
         if (FAILED(hr)) {
             PostMessageW(m_hwnd, WM_PHOENIX_FALLBACK, 0, 0);
         }
@@ -462,7 +481,12 @@ private:
 
 static bool InitWebView2(HWND hwnd, const std::wstring& userDataDirW)
 {
+    CreateDirectoryW(userDataDirW.c_str(), NULL);
+
     EnvironmentCompletedHandler* envHandler = new EnvironmentCompletedHandler(hwnd);
+    if (g_pEnvHandler) g_pEnvHandler->Release();
+    g_pEnvHandler = envHandler; // Keep alive until window cleanup (never premature Release)
+
     HRESULT hr = E_FAIL;
 
     // 1. Try optional WebView2Loader.dll beside executable if present
@@ -473,9 +497,9 @@ static bool InitWebView2(HWND hwnd, const std::wstring& userDataDirW)
                 GetProcAddress(hLoader, "CreateCoreWebView2EnvironmentWithOptions"));
         if (fn) {
             hr = fn(NULL, userDataDirW.c_str(), NULL, envHandler);
+            printf("PhoenixWin32: WebView2Loader hr=0x%08lx\n", static_cast<unsigned long>(hr));
             if (SUCCEEDED(hr)) {
                 g_hWebViewDll = hLoader;
-                envHandler->Release();
                 return true;
             }
         }
@@ -485,6 +509,7 @@ static bool InitWebView2(HWND hwnd, const std::wstring& userDataDirW)
     // 2. Built-in zero-DLL loader: load EmbeddedBrowserWebView.dll from Windows' WebView2 Runtime
     std::wstring dllPath = FindEmbeddedWebViewDll();
     if (!dllPath.empty()) {
+        printf("PhoenixWin32: Found EmbeddedBrowserWebView.dll\n");
         HMODULE hEmbedded = LoadLibraryW(dllPath.c_str());
         if (hEmbedded) {
             PFN_CreateWebViewEnvironmentWithOptionsInternal fn =
@@ -493,17 +518,24 @@ static bool InitWebView2(HWND hwnd, const std::wstring& userDataDirW)
             if (fn) {
                 // runtimeType = 0 (installed Evergreen WebView2 Runtime)
                 hr = fn(true, 0, userDataDirW.c_str(), NULL, envHandler);
+                printf("PhoenixWin32: CreateWebViewEnvironmentWithOptionsInternal hr=0x%08lx\n",
+                       static_cast<unsigned long>(hr));
                 if (SUCCEEDED(hr)) {
                     g_hWebViewDll = hEmbedded;
-                    envHandler->Release();
                     return true;
                 }
+            } else {
+                printf("PhoenixWin32: Export CreateWebViewEnvironmentWithOptionsInternal missing\n");
             }
-            FreeLibrary(hEmbedded);
+            // Do NOT FreeLibrary(hEmbedded) — WebView2 runtime DLL must remain mapped until process exit
+            g_hWebViewDll = hEmbedded;
+        } else {
+            printf("PhoenixWin32: LoadLibraryW failed err=%lu\n", static_cast<unsigned long>(GetLastError()));
         }
+    } else {
+        printf("PhoenixWin32: EmbeddedBrowserWebView.dll not found in registry or default paths\n");
     }
 
-    envHandler->Release();
     return false;
 }
 
@@ -517,6 +549,18 @@ static void CleanupWebViewObjects()
         g_pController->Close();
         g_pController->Release();
         g_pController = NULL;
+    }
+    if (g_pEnvironment) {
+        g_pEnvironment->Release();
+        g_pEnvironment = NULL;
+    }
+    if (g_pCtrlHandler) {
+        g_pCtrlHandler->Release();
+        g_pCtrlHandler = NULL;
+    }
+    if (g_pEnvHandler) {
+        g_pEnvHandler->Release();
+        g_pEnvHandler = NULL;
     }
 }
 
@@ -610,7 +654,7 @@ static DWORD WINAPI PhoenixWin32ThreadProc(LPVOID lpParam)
     wc.hInstance = hInst;
     wc.hIcon = hIconBig;
     wc.hIconSm = hIconSmall;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
     wc.hbrBackground = hDarkBrush;
     wc.lpszClassName = L"XCCXPhoenixDesktopWindow";
     RegisterClassExW(&wc);
