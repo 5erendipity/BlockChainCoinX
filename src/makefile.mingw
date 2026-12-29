@@ -76,6 +76,7 @@ OBJS= \
     obj/walletdb.o \
     obj/noui.o \
     obj/phoenixui.o \
+    obj/phoenix_win32.o \
     obj/kernel.o \
     obj/pbkdf2.o \
     obj/scrypt.o \
@@ -94,6 +95,7 @@ OBJS= \
 
 WINDRES ?= $(if $(findstring -g++,$(CXX)),$(patsubst %-g++,%-windres,$(CXX)),windres)
 PHOENIX_OBJS = $(patsubst obj/init.o,obj/init-phoenix.o,$(OBJS)) obj/phoenix-res.o
+PHOENIX_LDFLAGS = $(patsubst -mconsole,-mwindows,$(LDFLAGS))
 
 all: blockchaincoinx.exe blockchaincoinxd.exe
 
@@ -124,7 +126,7 @@ obj/scrypt-x86_64.o: scrypt-x86_64.S
 	$(CXX) -c $(CFLAGS) -o $@ $<
 
 blockchaincoinx.exe: $(PHOENIX_OBJS)
-	$(CXX) $(CFLAGS) $(LDFLAGS) -o $@ $(LIBPATHS) $^ $(LIBS)
+	$(CXX) $(CFLAGS) $(PHOENIX_LDFLAGS) -o $@ $(LIBPATHS) $^ $(LIBS)
 
 blockchaincoinxd.exe: $(OBJS:obj/%=obj/%)
 	$(CXX) $(CFLAGS) $(LDFLAGS) -o $@ $(LIBPATHS) $^ $(LIBS)

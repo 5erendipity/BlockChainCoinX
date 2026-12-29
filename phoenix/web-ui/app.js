@@ -227,11 +227,12 @@
   async function bootstrapAuth() {
     if (state.previewMode) return;
     const hash = window.location.hash || '';
-    const match = hash.match(/token=([A-Za-z0-9_-]{24,128})/);
+    const search = window.location.search || '';
+    const match = hash.match(/token=([A-Za-z0-9_-]{24,128})/) || search.match(/(?:^\?|&)token=([A-Za-z0-9_-]{24,128})/);
     if (match) {
       const bootToken = match[1];
       // Immediately strip bootstrap token from URL bar & history
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      window.history.replaceState(null, '', window.location.pathname);
       try {
         const res = await fetch('/api/auth/exchange', {
           method: 'POST',
@@ -402,11 +403,11 @@
       state.connected = false;
       $('sidebar-conn-state').textContent = 'Offline';
       $('connection-banner').hidden = false;
-      $('connection-banner-title').textContent = 'Unable to reach local PhoeniX daemon';
+      $('connection-banner-title').textContent = 'Unable to reach local XCCX node';
       $('connection-banner-text').textContent =
         err instanceof Error
           ? err.message
-          : 'Confirm blockchaincoinx is running and reopen the wallet via the PhoeniX launcher.';
+          : 'Confirm blockchaincoinx is running and reopen the wallet via blockchaincoinx.exe.';
     }
   }
 

@@ -19,6 +19,8 @@ ASSETS = [
     ("app.js", "application/javascript; charset=utf-8", "kPhoenixAsset_app_js"),
     ("xccx-logo.png", "image/png", "kPhoenixAsset_xccx_logo_png"),
     ("xccx-desktop.png", "image/png", "kPhoenixAsset_xccx_desktop_png"),
+    ("favicon.ico", "image/x-icon", "kPhoenixAsset_favicon_ico"),
+    ("manifest.json", "application/manifest+json; charset=utf-8", "kPhoenixAsset_manifest_json"),
 ]
 
 

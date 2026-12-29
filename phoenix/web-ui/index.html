@@ -4,7 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>XCCX — BlockChainCoinX Local Wallet</title>
-  <link rel="icon" type="image/png" href="./xccx-desktop.png" />
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/xccx-desktop.png" />
+  <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -98,7 +101,7 @@
           <div class="notice-body">
             <strong id="connection-banner-title">Local daemon not connected</strong>
             <p id="connection-banner-text">
-              Start <code>blockchaincoinxd</code> and launch the PhoeniX local bridge on <code>127.0.0.1</code> to load live wallet state.
+              Start <code>blockchaincoinx</code> to load live local wallet state on <code>127.0.0.1</code>.
             </p>
           </div>
           <button type="button" class="btn btn-secondary" id="btn-retry-conn">Retry</button>

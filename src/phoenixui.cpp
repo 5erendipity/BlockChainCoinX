@@ -33,6 +33,7 @@
 #endif
 
 #include "phoenixui.h"
+#include "phoenix_win32.h"
 #include "phoenix_assets.h"
 #include "bitcoinrpc.h"
 #include "init.h"
@@ -81,6 +82,7 @@ static int g_nListenPort = 0;
 static std::string g_strBootToken;
 static std::string g_strSessionToken;
 static bool g_fBootConsumed = false;
+static int64_t g_nBootIssuedAt = 0;
 static std::map<std::string, std::string> g_mapLabels;
 static bool g_fLabelsLoaded = false;
 
@@ -348,6 +350,7 @@ static bool ExecuteInProcessRpc(const std::string& method, const Array& params, 
 struct HttpRequest {
     std::string method;
     std::string path;
+    std::string query;
     std::map<std::string, std::string> headers; // lowercased header names
     std::string body;
 };
@@ -367,6 +370,7 @@ static const char* HttpReasonPhrase(int status)
 {
     switch (status) {
         case 200: return "OK";
+        case 302: return "Found";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
         case 403: return "Forbidden";
@@ -467,7 +471,13 @@ static bool ReadHttpRequest(SOCKET sock, HttpRequest& req, int& errStatusOut, st
     }
 
     size_t qpos = target.find('?');
-    req.path = (qpos == std::string::npos) ? target : target.substr(0, qpos);
+    if (qpos == std::string::npos) {
+        req.path = target;
+        req.query.clear();
+    } else {
+        req.path = target.substr(0, qpos);
+        req.query = target.substr(qpos + 1);
+    }
 
     std::string line;
     while (std::getline(iss, line)) {
@@ -537,6 +547,24 @@ static std::string ExtractCookieValue(const std::string& cookieHeader, const std
         }
         if (semi == std::string::npos) break;
         pos = semi + 1;
+    }
+    return "";
+}
+
+static std::string ExtractQueryParam(const std::string& query, const std::string& paramName)
+{
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        std::string part = (amp == std::string::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+        size_t eq = part.find('=');
+        if (eq != std::string::npos) {
+            if (part.substr(0, eq) == paramName) {
+                return part.substr(eq + 1);
+            }
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
     }
     return "";
 }
@@ -708,10 +736,34 @@ static void HandleClientConnection(SOCKET clientSock)
         return;
     }
 
-    if (req.method == "GET") {
+    if (req.method == "GET" || req.method == "HEAD") {
+        if (req.method == "GET" && req.path == "/auth") {
+            std::string presented = ExtractQueryParam(req.query, "token");
+            std::string sessTok;
+            bool ok = CheckSessionAuth(req);
+            if (!ok && !presented.empty()) {
+                int64_t now = GetTime();
+                LOCK(cs_phoenixState);
+                const bool withinWindow = (g_nBootIssuedAt > 0 && (now - g_nBootIssuedAt) <= 30);
+                if (!g_fBootConsumed && withinWindow && TimingResistantEqual(presented, g_strBootToken)) {
+                    sessTok = g_strSessionToken;
+                    ok = true;
+                }
+            }
+            std::string extra = "Location: /\r\n";
+            if (ok && !sessTok.empty()) {
+                extra += "Set-Cookie: phoenix_session=" + sessTok + "; HttpOnly; SameSite=Strict; Path=/\r\n";
+            }
+            SendHttpResponse(clientSock, 302, "text/plain; charset=utf-8", "", 0, extra);
+            closesocket(clientSock);
+            return;
+        }
+
         const PhoenixStaticAsset* asset = FindPhoenixStaticAsset(req.path.c_str());
         if (!asset) {
             SendJsonError(clientSock, 404, "Not found.");
+        } else if (req.method == "HEAD") {
+            SendHttpResponse(clientSock, 200, asset->content_type, NULL, 0);
         } else {
             SendHttpResponse(clientSock, 200, asset->content_type, asset->data, asset->size);
         }
@@ -768,9 +820,15 @@ static void HandleClientConnection(SOCKET clientSock)
     }
 
     if (!CheckSessionAuth(req)) {
-        SendJsonError(clientSock, 401, "Session not authenticated. Open PhoeniX via the local launcher.");
+        SendJsonError(clientSock, 401, "Session not authenticated. Launch XCCX via blockchaincoinx.exe.");
         closesocket(clientSock);
         return;
+    }
+
+    // Burn the one-time launch token as soon as the UI completes its first authenticated API call
+    if (!g_fBootConsumed) {
+        LOCK(cs_phoenixState);
+        g_fBootConsumed = true;
     }
 
     if (req.path == "/api/meta") {
@@ -1267,6 +1325,7 @@ bool StartPhoenixUI()
         g_strBootToken = bootTok;
         g_strSessionToken = sessTok;
         g_fBootConsumed = false;
+        g_nBootIssuedAt = GetTime();
     }
 
     if (!NewThread(ThreadPhoenixAcceptLoop, NULL)) {
@@ -1277,15 +1336,27 @@ bool StartPhoenixUI()
     }
 
     std::ostringstream url;
-    url << "http://127.0.0.1:" << boundPort << "/#token=" << bootTok;
+    url << "http://127.0.0.1:" << boundPort << "/auth?token=" << bootTok;
     std::string launchUrl = url.str();
 
-    fprintf(stderr, "  [+] PhoeniX Embedded UI active on http://127.0.0.1:%d/\n", boundPort);
+    fprintf(stderr, "  [+] XCCX Embedded UI active on http://127.0.0.1:%d/\n", boundPort);
     fprintf(stderr, "  [+] Data Directory: %s%s\n", GetDataDir().string().c_str(), g_fPortableActive ? " (Portable USB mode)" : "");
     fprintf(stderr, "  [+] One-time launch URL: %s\n", launchUrl.c_str());
 
     if (!GetBoolArg("-phoenixnobrowser", false)) {
+#ifdef WIN32
+        const bool fUseBrowser = GetBoolArg("-phoenixtab", false) || GetBoolArg("-phoenixbrowser", false);
+        if (!fUseBrowser) {
+            std::string wvProfile = (GetDataDir() / "phoenix-webview2").string();
+            if (!StartPhoenixWin32Window(launchUrl, wvProfile, &OpenSystemBrowser)) {
+                OpenSystemBrowser(launchUrl);
+            }
+        } else {
+            OpenSystemBrowser(launchUrl);
+        }
+#else
         OpenSystemBrowser(launchUrl);
+#endif
     }
     return true;
 }
@@ -1293,6 +1364,9 @@ bool StartPhoenixUI()
 void StopPhoenixUI()
 {
     g_fPhoenixStop = true;
+#ifdef WIN32
+    StopPhoenixWin32Window();
+#endif
     SOCKET s = INVALID_SOCKET;
     {
         LOCK(cs_phoenixState);

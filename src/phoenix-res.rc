@@ -1,3 +1,5 @@
+#define IDI_ICON1 101
+
 IDI_ICON1 ICON DISCARDABLE "../phoenix/assets/xccx-desktop.ico"
 
 #include <windows.h>
