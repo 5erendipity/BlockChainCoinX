@@ -37,6 +37,7 @@
     internalAddrs: new Set(),
     info: null,
     staking: null,
+    blockIntervals: null,
     lastBlockTime: null,
     syncSamples: [],
     encryptionPromptDismissed: false,
@@ -810,6 +811,38 @@
     }
 
     state.info = baseInfo;
+    // Deterministic 1h preview block intervals for the static UI preview only
+    const previewTipH = baseInfo.blocks || 1997439;
+    const previewNowSec = Math.floor(Date.now() / 1000);
+    const pattern = [
+      48, 62, 54, 71, 66, 44, 59, 63, 78, 52, 61, 49, 68, 55, 134, 60, 58, 65,
+      47, 72, 64, 51, 69, 57, 62, 43, 66, 74, 59, 53, 61, 67, 48, 142, 63, 55,
+      58, 70, 64, 46, 73, 59, 62, 52, 68, 57, 61, 49, 65, 56, 63, 75, 51, 60, 69, 45,
+    ];
+    let cursorT = previewNowSec;
+    const prevList = [];
+    for (let i = pattern.length - 1; i >= 0; i -= 1) {
+      const dt = pattern[i];
+      prevList.unshift({
+        h: previewTipH - (pattern.length - 1 - i),
+        t: cursorT,
+        dt,
+        pos: i % 9 !== 0,
+      });
+      cursorT -= dt;
+    }
+    const sum = prevList.reduce((acc, x) => acc + x.dt, 0);
+    state.blockIntervals = {
+      targetSec: 64,
+      windowSec: 3600,
+      tipHeight: previewTipH,
+      tipTime: previewNowSec,
+      count: prevList.length,
+      avgSec: sum / prevList.length,
+      minSec: Math.min(...prevList.map((x) => x.dt)),
+      maxSec: Math.max(...prevList.map((x) => x.dt)),
+      intervals: prevList,
+    };
   }
 
   function applyPreviewScenario(scenario, openEncryptNow) {
@@ -941,6 +974,9 @@
         if (metaResp.labels && typeof metaResp.labels === 'object') {
           state.labels = metaResp.labels;
         }
+        if (metaResp.blockIntervals && typeof metaResp.blockIntervals === 'object') {
+          state.blockIntervals = metaResp.blockIntervals;
+        }
       }
 
       rebuildInternalAddressSet(groupings);
@@ -986,6 +1022,122 @@
     }
   }
 
+  function renderBlockIntervalsChart() {
+    const card = $('block-intervals-card');
+    const plotWrap = $('bi-plot-wrap');
+    if (!card || !plotWrap) return;
+
+    const bi = state.blockIntervals;
+    if (!state.connected && !bi) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+
+    const targetSec = bi && typeof bi.targetSec === 'number' && bi.targetSec > 0 ? bi.targetSec : 64;
+    const list = bi && Array.isArray(bi.intervals) ? bi.intervals : [];
+    const metaEl = $('bi-meta');
+    const avgEl = $('bi-avg');
+    const minEl = $('bi-min');
+    const maxEl = $('bi-max');
+    const hoverEl = $('bi-hover');
+
+    if (hoverEl) {
+      hoverEl.hidden = true;
+      hoverEl.textContent = '';
+    }
+
+    if (list.length === 0) {
+      if (metaEl) metaEl.textContent = `0 blocks · ${targetSec}s target`;
+      if (avgEl) avgEl.textContent = '—';
+      if (minEl) minEl.textContent = '—';
+      if (maxEl) maxEl.textContent = '—';
+      clearNode(plotWrap);
+      plotWrap.appendChild(el('div', 'bi-empty mono', 'Awaiting local chain blocks…'));
+      return;
+    }
+
+    const dts = list.map((item) => Math.max(0, Number(item.dt || 0)));
+    const avgSec =
+      typeof bi.avgSec === 'number' && Number.isFinite(bi.avgSec)
+        ? bi.avgSec
+        : dts.reduce((a, b) => a + b, 0) / dts.length;
+    const minSec = typeof bi.minSec === 'number' ? bi.minSec : Math.min(...dts);
+    const maxSec = typeof bi.maxSec === 'number' ? bi.maxSec : Math.max(...dts);
+
+    if (metaEl) metaEl.textContent = `${list.length} block${list.length === 1 ? '' : 's'} · ${targetSec}s target`;
+    if (avgEl) avgEl.textContent = `${avgSec.toFixed(1)}s`;
+    if (minEl) minEl.textContent = `${Math.round(minSec)}s`;
+    if (maxEl) maxEl.textContent = `${Math.round(maxSec)}s`;
+
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const vbW = 1000;
+    const vbH = 30;
+    const yMax = Math.max(targetSec * 2, Math.min(480, Math.ceil(maxSec * 1.12)));
+
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('class', 'bi-svg');
+    svg.setAttribute('viewBox', `0 0 ${vbW} ${vbH}`);
+    svg.setAttribute('preserveAspectRatio', 'none');
+
+    // Dashed 64s target reference line
+    const targetY = Math.max(1.5, Math.min(vbH - 1.5, vbH - (targetSec / yMax) * (vbH - 2)));
+    const line = document.createElementNS(svgNS, 'line');
+    line.setAttribute('class', 'bi-target-line');
+    line.setAttribute('x1', '0');
+    line.setAttribute('x2', String(vbW));
+    line.setAttribute('y1', targetY.toFixed(2));
+    line.setAttribute('y2', targetY.toFixed(2));
+    svg.appendChild(line);
+
+    const n = list.length;
+    const slotW = vbW / n;
+    const gap = Math.min(4, slotW * 0.24);
+    const barW = Math.max(2, slotW - gap);
+
+    for (let i = 0; i < n; i += 1) {
+      const item = list[i];
+      const dt = dts[i];
+      const clampedDt = Math.min(dt, yMax);
+      const barH = Math.max(2.5, (clampedDt / yMax) * (vbH - 2));
+      const x = i * slotW + gap * 0.5;
+      const y = vbH - barH;
+
+      const rect = document.createElementNS(svgNS, 'rect');
+      rect.setAttribute('class', dt > 120 ? 'bi-bar is-slow' : 'bi-bar');
+      rect.setAttribute('x', x.toFixed(2));
+      rect.setAttribute('y', y.toFixed(2));
+      rect.setAttribute('width', barW.toFixed(2));
+      rect.setAttribute('height', barH.toFixed(2));
+      rect.setAttribute('rx', '1');
+
+      const kind = item.pos ? 'PoS' : 'PoW';
+      const timeLabel = item.t ? new Date(Number(item.t) * 1000).toLocaleTimeString() : '';
+      const tipText = `Block #${fmtInt(item.h)} · ${Math.round(dt)}s · ${kind}${timeLabel ? ` · ${timeLabel}` : ''}`;
+
+      const title = document.createElementNS(svgNS, 'title');
+      title.textContent = tipText;
+      rect.appendChild(title);
+
+      rect.addEventListener('mouseenter', () => {
+        if (hoverEl) {
+          hoverEl.textContent = tipText;
+          hoverEl.hidden = false;
+        }
+      });
+      rect.addEventListener('mouseleave', () => {
+        if (hoverEl) {
+          hoverEl.hidden = true;
+        }
+      });
+
+      svg.appendChild(rect);
+    }
+
+    clearNode(plotWrap);
+    plotWrap.appendChild(svg);
+  }
+
   /* ---- Renderers ---- */
   function renderAll() {
     const info = state.info || {};
@@ -1004,6 +1156,7 @@
     $('sidebar-height').textContent = fmtInt(info.blocks);
     $('sidebar-peers').textContent = fmtInt(info.connections);
 
+    renderBlockIntervalsChart();
     renderSyncBanner();
 
     $('ov-total-balance').textContent = `${fmtAmount(total, 4)} XCCX`;
@@ -1720,10 +1873,6 @@
     });
 
     // Bootstrap Resync (Node tab)
-    const BOOTSTRAP_URLS = {
-      core: 'https://139.180.174.204/bootstrap/xccx-core-latest.tar.gz',
-      lite: 'https://139.180.174.204/bootstrap/xccx-lite-latest.tar.gz',
-    };
     let resyncPollTimer = null;
 
     function getSelectedResyncSource() {
@@ -1731,27 +1880,38 @@
       return checked ? checked.value : 'core';
     }
 
+    function normalizeLocalPathInput(raw) {
+      let val = String(raw || '').trim();
+      if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
+        val = val.slice(1, -1).trim();
+      }
+      return val;
+    }
+
     function updateResyncFormState() {
       const src = getSelectedResyncSource();
-      const customWrap = $('resync-custom-url-wrap');
-      if (customWrap) customWrap.hidden = src !== 'custom';
+      const localWrap = $('resync-local-file-wrap');
+      if (localWrap) localWrap.hidden = src !== 'local';
 
       const ack = $('resync-ack') ? $('resync-ack').checked : false;
-      let urlValid = true;
-      if (src === 'custom') {
-        const val = ($('resync-custom-url') ? $('resync-custom-url').value : '').trim();
-        urlValid = /^https:\/\/[A-Za-z0-9._~:/?%+-]+\.tar\.gz$/i.test(val);
+      let inputValid = true;
+      if (src === 'local') {
+        const fp = normalizeLocalPathInput($('resync-local-path') ? $('resync-local-path').value : '');
+        const sha = ($('resync-local-sha') ? $('resync-local-sha').value : '').trim();
+        const pathOk = fp.length > 7 && /\.tar\.gz$/i.test(fp);
+        const shaOk = sha === '' || /^[a-fA-F0-9]{64}(\s+.*)?$/.test(sha);
+        inputValid = pathOk && shaOk;
       }
       if ($('btn-resync-submit')) {
-        $('btn-resync-submit').disabled = !(ack && urlValid);
+        $('btn-resync-submit').disabled = !(ack && inputValid);
       }
     }
 
     function setResyncProgressUI(phase, pct, msg, etaText, isDone, isError) {
       const phaseLabels = {
         stopping: 'Stopping Daemon Cleanly…',
-        downloading: 'Downloading Verified Bootstrap…',
-        verifying: 'Verifying SHA-256 Integrity…',
+        downloading: 'Downloading Core Full Bootstrap…',
+        verifying: 'Verifying Archive Integrity…',
         extracting: 'Replacing Old Blocks & Extracting…',
         ready: 'Bootstrap Resync Complete',
         error: 'Bootstrap Resync Aborted Safely',
@@ -1797,7 +1957,13 @@
       }
       const coreRadio = document.querySelector('input[name="resync-source"][value="core"]');
       if (coreRadio) coreRadio.checked = true;
-      if ($('resync-custom-url')) $('resync-custom-url').value = '';
+      if ($('resync-local-path')) $('resync-local-path').value = '';
+      if ($('resync-local-sha')) $('resync-local-sha').value = '';
+      if ($('resync-local-info')) {
+        $('resync-local-info').classList.remove('is-ok');
+        $('resync-local-info').innerHTML =
+          'Click Browse… to pick your downloaded <code>.tar.gz</code> archive (never deleted after extraction).';
+      }
       if ($('resync-ack')) $('resync-ack').checked = false;
       $('resync-config-step').hidden = false;
       $('resync-progress-step').hidden = true;
@@ -1812,11 +1978,56 @@
     document.querySelectorAll('input[name="resync-source"]').forEach((r) => {
       r.addEventListener('change', updateResyncFormState);
     });
-    if ($('resync-custom-url')) {
-      $('resync-custom-url').addEventListener('input', updateResyncFormState);
+    if ($('resync-local-path')) {
+      $('resync-local-path').addEventListener('input', updateResyncFormState);
+    }
+    if ($('resync-local-sha')) {
+      $('resync-local-sha').addEventListener('input', updateResyncFormState);
     }
     if ($('resync-ack')) {
       $('resync-ack').addEventListener('change', updateResyncFormState);
+    }
+    if ($('btn-resync-browse')) {
+      $('btn-resync-browse').addEventListener('click', async () => {
+        const btn = $('btn-resync-browse');
+        const infoEl = $('resync-local-info');
+        if (state.previewMode) {
+          $('resync-local-path').value = 'C:\\Users\\6\\Downloads\\xccx-core-latest.tar.gz';
+          if (infoEl) {
+            infoEl.classList.add('is-ok');
+            infoEl.textContent = 'Selected archive (1.54 GB) · Sibling xccx-core-latest.sha256 detected.';
+          }
+          updateResyncFormState();
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = 'Opening…';
+        try {
+          const res = await apiPost('/api/node/pick-bootstrap-file', {});
+          if (res && !res.cancelled && res.path) {
+            $('resync-local-path').value = res.path;
+            if (infoEl) {
+              const sizeStr =
+                typeof res.sizeBytes === 'number' && res.sizeBytes > 0
+                  ? res.sizeBytes >= 1024 * 1024 * 1024
+                    ? `${(res.sizeBytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+                    : `${(res.sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                  : '';
+              const shaNote = res.hasSha256
+                ? `Sibling ${res.sha256File || '.sha256'} found (${res.sha256Preview || ''}…) — will auto-verify.`
+                : 'No sibling .sha256 found — archive contents will still be verified before replacing blocks.';
+              infoEl.classList.toggle('is-ok', !!res.hasSha256);
+              infoEl.textContent = sizeStr ? `Selected (${sizeStr}) · ${shaNote}` : shaNote;
+            }
+            updateResyncFormState();
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Could not open file picker.', 'err');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = 'Browse…';
+        }
+      });
     }
     if ($('btn-resync-done')) {
       $('btn-resync-done').addEventListener('click', () => {
@@ -1831,11 +2042,9 @@
     if ($('btn-resync-submit')) {
       $('btn-resync-submit').addEventListener('click', async () => {
         const src = getSelectedResyncSource();
-        const mode = src === 'p2p' ? 'p2p' : 'bootstrap';
-        let url = '';
-        if (mode === 'bootstrap') {
-          url = src === 'custom' ? $('resync-custom-url').value.trim() : BOOTSTRAP_URLS[src] || BOOTSTRAP_URLS.core;
-        }
+        const mode = src === 'p2p' ? 'p2p' : src === 'local' ? 'local' : 'bootstrap';
+        const filePath = mode === 'local' ? normalizeLocalPathInput($('resync-local-path').value) : '';
+        const sha256 = mode === 'local' && $('resync-local-sha') ? $('resync-local-sha').value.trim() : '';
 
         $('resync-config-step').hidden = true;
         $('resync-progress-step').hidden = false;
@@ -1855,12 +2064,18 @@
                   ['extracting', 45, 'Preview: removing old blk*.dat & txleveldb/ (wallet.dat preserved)…', 'Cleaning…', false, false],
                   ['ready', 100, 'Preview: old block data cleared! Restarting PhoeniX for fresh P2P sync.', 'Complete', true, false],
                 ]
-              : [
-                  ['downloading', 38, 'Preview: downloading verified bootstrap archive (189 MB / 498 MB)…', 'ETA ~18s', false, false],
-                  ['verifying', 82, 'Preview: verifying SHA-256 checksum before touching old blocks…', 'Checking…', false, false],
-                  ['extracting', 94, 'Preview: deleting old blk*.dat & txleveldb/ and extracting verified blocks…', 'Extracting…', false, false],
-                  ['ready', 100, 'Preview: bootstrap resync complete! Restarting PhoeniX wallet.', 'Complete', true, false],
-                ];
+              : mode === 'local'
+                ? [
+                    ['verifying', 48, 'Preview: verifying local GitHub Releases archive SHA-256 & tar allowlist…', 'Checking…', false, false],
+                    ['extracting', 88, 'Preview: deleting old blk*.dat & txleveldb/ and extracting local archive…', 'Extracting…', false, false],
+                    ['ready', 100, 'Preview: local bootstrap resync complete! Restarting PhoeniX wallet.', 'Complete', true, false],
+                  ]
+                : [
+                    ['downloading', 38, 'Preview: downloading verified Core Full Bootstrap archive (610 MB / 1.54 GB)…', 'ETA ~24s', false, false],
+                    ['verifying', 82, 'Preview: verifying SHA-256 checksum before touching old blocks…', 'Checking…', false, false],
+                    ['extracting', 94, 'Preview: deleting old blk*.dat & txleveldb/ and extracting verified blocks…', 'Extracting…', false, false],
+                    ['ready', 100, 'Preview: bootstrap resync complete! Restarting PhoeniX wallet.', 'Complete', true, false],
+                  ];
           let idx = 0;
           resyncPollTimer = window.setInterval(() => {
             const st = steps[idx++];
@@ -1875,7 +2090,11 @@
         }
 
         try {
-          await apiPost('/api/node/bootstrap-resync', { confirm: true, mode, url });
+          const payload =
+            mode === 'local'
+              ? { confirm: true, mode, filePath, sha256 }
+              : { confirm: true, mode };
+          await apiPost('/api/node/bootstrap-resync', payload);
           state.shuttingDown = true;
           if (state.pollTimer) {
             window.clearInterval(state.pollTimer);

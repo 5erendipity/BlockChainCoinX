@@ -132,6 +132,24 @@
           <button type="button" class="btn btn-secondary" id="btn-retry-conn">Retry</button>
         </div>
 
+        <div class="block-intervals-card" id="block-intervals-card" hidden>
+          <div class="bi-header">
+            <div class="bi-left">
+              <strong class="bi-title">Block Time Intervals (1h)</strong>
+              <span class="bi-meta mono tabular" id="bi-meta">— blocks · 64s target</span>
+              <span class="bi-hover mono tabular" id="bi-hover" hidden></span>
+            </div>
+            <div class="bi-stats mono tabular" id="bi-stats">
+              <span>Avg <strong class="bi-avg" id="bi-avg">—</strong></span>
+              <span>Min <span id="bi-min">—</span></span>
+              <span>Max <span id="bi-max">—</span></span>
+            </div>
+          </div>
+          <div class="bi-plot-wrap" id="bi-plot-wrap" aria-label="Last 1 hour block time intervals chart">
+            <div class="bi-empty mono" id="bi-empty">Awaiting local chain blocks…</div>
+          </div>
+        </div>
+
         <div class="sync-card" id="sync-banner" hidden>
           <div class="sync-header">
             <div class="sync-title-block">
@@ -570,7 +588,7 @@
             <div class="panel-header wrap-header">
               <div>
                 <h2>Blockchain Data &amp; Bootstrap Resync</h2>
-                <div class="meta-text">Cleanly stop daemon, download SHA-256 verified blocks from WebWaL, remove old blk*.dat &amp; txleveldb/, and restart automatically.</div>
+                <div class="meta-text">Cleanly stop daemon, load SHA-256 verified full Core blocks (online or from a local GitHub Releases archive), replace old blk*.dat &amp; txleveldb/, and restart automatically.</div>
               </div>
               <button type="button" class="btn btn-secondary" id="btn-open-bootstrap-resync">Bootstrap Resync</button>
             </div>
@@ -821,17 +839,16 @@
             <label class="resync-option-card">
               <input type="radio" name="resync-source" value="core" checked />
               <div class="resync-option-body">
-                <strong>WebWaL Core Full Bootstrap</strong>
+                <strong>Core Full Bootstrap</strong>
                 <span class="mono">https://139.180.174.204/bootstrap/xccx-core-latest.tar.gz</span>
-                <span class="resync-option-note">Full archival node snapshot (safe-aborts without deleting blocks if not yet published).</span>
+                <span class="resync-option-note">Full unpruned archival blockchain snapshot (SHA-256 verified before replacing old blocks).</span>
               </div>
             </label>
             <label class="resync-option-card">
-              <input type="radio" name="resync-source" value="lite" />
+              <input type="radio" name="resync-source" value="local" />
               <div class="resync-option-body">
-                <strong>WebWaL Fast Snapshot (Live Now)</strong>
-                <span class="mono">https://139.180.174.204/bootstrap/xccx-lite-latest.tar.gz</span>
-                <span class="resync-option-note">Live SHA-256 verified snapshot on WebWaL (~498 MB) for fast catch-up testing.</span>
+                <strong>Local File (.tar.gz)</strong>
+                <span class="resync-option-note">Open a full Core bootstrap archive manually downloaded from GitHub Releases (auto-verifies sibling .sha256 if present).</span>
               </div>
             </label>
             <label class="resync-option-card">
@@ -841,20 +858,19 @@
                 <span class="resync-option-note">Deletes only old blk*.dat &amp; txleveldb/ and resyncs from genesis over P2P seeds.</span>
               </div>
             </label>
-            <label class="resync-option-card">
-              <input type="radio" name="resync-source" value="custom" />
-              <div class="resync-option-body">
-                <strong>Custom HTTPS Bootstrap URL</strong>
-                <span class="resync-option-note">Provide your own HTTPS .tar.gz URL with a matching .sha256 file.</span>
-              </div>
-            </label>
           </div>
         </div>
 
-        <div class="field" id="resync-custom-url-wrap" hidden>
-          <label for="resync-custom-url">Custom HTTPS Archive URL (.tar.gz)</label>
-          <input type="url" id="resync-custom-url" class="input mono" placeholder="https://example.com/bootstrap/xccx-core-latest.tar.gz" autocomplete="off" spellcheck="false" />
-          <div class="field-hint">Must use HTTPS, end in <code>.tar.gz</code>, and have a sibling <code>.sha256</code> checksum file.</div>
+        <div class="field" id="resync-local-file-wrap" hidden>
+          <label for="resync-local-path">Local Bootstrap Archive (.tar.gz)</label>
+          <div class="resync-file-row">
+            <input type="text" id="resync-local-path" class="input mono" placeholder="C:\Users\...\Downloads\xccx-core-latest.tar.gz" autocomplete="off" spellcheck="false" />
+            <button type="button" class="btn btn-secondary" id="btn-resync-browse">Browse…</button>
+          </div>
+          <div class="field-hint resync-local-meta" id="resync-local-info">Click Browse… to pick your downloaded <code>.tar.gz</code> archive (never deleted after extraction).</div>
+
+          <label for="resync-local-sha" class="resync-sub-label">Optional SHA-256 Checksum (from GitHub Releases)</label>
+          <input type="text" id="resync-local-sha" class="input mono" placeholder="Auto-detected if matching .sha256 file is in the same folder" autocomplete="off" spellcheck="false" />
         </div>
 
         <label class="checkbox-label">

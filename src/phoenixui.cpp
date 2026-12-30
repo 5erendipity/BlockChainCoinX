@@ -28,6 +28,7 @@
 #ifdef WIN32
 #include <windows.h>
 #include <shellapi.h>
+#include <commdlg.h>
 #endif
 
 #ifdef __APPLE__
@@ -39,6 +40,7 @@
 #include "phoenix_assets.h"
 #include "bitcoinrpc.h"
 #include "init.h"
+#include "main.h"
 #include "sync.h"
 #include "util.h"
 
@@ -93,7 +95,11 @@ static bool g_fResyncTriggered = false;
 static const char* kDefaultCoreBootstrapUrl =
     "https://139.180.174.204/bootstrap/xccx-core-latest.tar.gz";
 
-static bool IsValidBootstrapHttpsUrl(const std::string& url);
+static bool IsValidLocalBootstrapArchivePath(const std::string& rawPath, std::string& errOut);
+static bool FindSiblingSha256File(const boost::filesystem::path& archivePath, boost::filesystem::path& shaOut, std::string& hexOut);
+static bool PickLocalBootstrapArchiveFile(std::string& pathOut, std::string& errOut);
+static bool ParseExpectedSha256Hex(const std::string& text, std::string& hexOut);
+static Object BuildBlockIntervalsObject();
 static void WriteBootstrapStatusFile(
     const boost::filesystem::path& dataDir,
     const std::string& phase,
@@ -106,6 +112,8 @@ static bool SpawnBootstrapResyncWorker(
     const std::string& dataDir,
     const std::string& mode,
     const std::string& url,
+    const std::string& localFile,
+    const std::string& expectedSha,
     int port,
     std::string& errOut);
 static void RunPhoenixBootstrapWorker();
@@ -976,6 +984,7 @@ static void HandleClientConnection(SOCKET clientSock)
         resp.push_back(Pair("requiresEncryption", true));
         resp.push_back(Pair("bootstrapStatus", LoadBootstrapStatusValue()));
         resp.push_back(Pair("labels", Value(LabelsSnapshotObject())));
+        resp.push_back(Pair("blockIntervals", Value(BuildBlockIntervalsObject())));
         SendJsonResponse(clientSock, 200, Value(resp));
         closesocket(clientSock);
         return;
@@ -1097,6 +1106,46 @@ static void HandleClientConnection(SOCKET clientSock)
         return;
     }
 
+    if (req.path == "/api/node/pick-bootstrap-file") {
+        std::string pickedPath;
+        std::string pickErr;
+        if (!PickLocalBootstrapArchiveFile(pickedPath, pickErr)) {
+            if (!pickErr.empty()) {
+                SendJsonError(clientSock, 500, pickErr);
+                closesocket(clientSock);
+                return;
+            }
+            Object resp;
+            resp.push_back(Pair("ok", true));
+            resp.push_back(Pair("cancelled", true));
+            SendJsonResponse(clientSock, 200, Value(resp));
+            closesocket(clientSock);
+            return;
+        }
+
+        boost::filesystem::path p(pickedPath);
+        boost::system::error_code ec;
+        int64_t sizeBytes = boost::filesystem::is_regular_file(p, ec)
+            ? static_cast<int64_t>(boost::filesystem::file_size(p, ec)) : -1;
+        boost::filesystem::path siblingSha;
+        std::string siblingHex;
+        bool hasSha = FindSiblingSha256File(p, siblingSha, siblingHex);
+
+        Object resp;
+        resp.push_back(Pair("ok", true));
+        resp.push_back(Pair("cancelled", false));
+        resp.push_back(Pair("path", pickedPath));
+        resp.push_back(Pair("sizeBytes", static_cast<boost::int64_t>(sizeBytes)));
+        resp.push_back(Pair("hasSha256", hasSha));
+        if (hasSha) {
+            resp.push_back(Pair("sha256File", siblingSha.filename().string()));
+            resp.push_back(Pair("sha256Preview", siblingHex.substr(0, 12)));
+        }
+        SendJsonResponse(clientSock, 200, Value(resp));
+        closesocket(clientSock);
+        return;
+    }
+
     if (req.path == "/api/node/bootstrap-resync") {
         const Value& confVal = find_value(bodyObj, "confirm");
         if (confVal.type() != bool_type || !confVal.get_bool()) {
@@ -1107,25 +1156,39 @@ static void HandleClientConnection(SOCKET clientSock)
 
         const Value& modeVal = find_value(bodyObj, "mode");
         std::string mode = (modeVal.type() == str_type) ? ToLowerAscii(TrimAscii(modeVal.get_str())) : "bootstrap";
-        if (mode != "bootstrap" && mode != "p2p") {
-            SendJsonError(clientSock, 400, "Invalid resync mode (expected 'bootstrap' or 'p2p').");
+        if (mode != "bootstrap" && mode != "local" && mode != "p2p") {
+            SendJsonError(clientSock, 400, "Invalid resync mode (expected 'bootstrap', 'local', or 'p2p').");
             closesocket(clientSock);
             return;
         }
 
-        const Value& urlVal = find_value(bodyObj, "url");
-        std::string url = (urlVal.type() == str_type) ? TrimAscii(urlVal.get_str()) : "";
+        std::string url;
+        std::string localFile;
+        std::string expectedSha;
+
         if (mode == "bootstrap") {
-            if (url.empty()) {
-                url = kDefaultCoreBootstrapUrl;
+            url = kDefaultCoreBootstrapUrl;
+        } else if (mode == "local") {
+            const Value& fpVal = find_value(bodyObj, "filePath");
+            localFile = (fpVal.type() == str_type) ? TrimAscii(fpVal.get_str()) : "";
+            if (localFile.size() >= 2 && localFile[0] == '"' && localFile[localFile.size() - 1] == '"') {
+                localFile = TrimAscii(localFile.substr(1, localFile.size() - 2));
             }
-            if (!IsValidBootstrapHttpsUrl(url)) {
-                SendJsonError(clientSock, 400, "Bootstrap URL must be a valid https://...tar.gz URL.");
+            std::string pathErr;
+            if (!IsValidLocalBootstrapArchivePath(localFile, pathErr)) {
+                SendJsonError(clientSock, 400, pathErr);
                 closesocket(clientSock);
                 return;
             }
-        } else {
-            url.clear();
+            const Value& shaVal = find_value(bodyObj, "sha256");
+            std::string rawSha = (shaVal.type() == str_type) ? TrimAscii(shaVal.get_str()) : "";
+            if (!rawSha.empty()) {
+                if (!ParseExpectedSha256Hex(rawSha, expectedSha)) {
+                    SendJsonError(clientSock, 400, "Optional SHA-256 checksum must be a 64-character hex digest.");
+                    closesocket(clientSock);
+                    return;
+                }
+            }
         }
 
         {
@@ -1141,7 +1204,7 @@ static void HandleClientConnection(SOCKET clientSock)
         boost::filesystem::path dataDir = GetDataDir();
         WriteBootstrapStatusFile(
             dataDir,
-            "downloading",
+            mode == "local" ? "verifying" : "downloading",
             0.0,
             -1,
             -1,
@@ -1149,7 +1212,7 @@ static void HandleClientConnection(SOCKET clientSock)
             "Stopping XCCX daemon cleanly before replacing block data (wallet.dat preserved)...");
 
         std::string spawnErr;
-        if (!SpawnBootstrapResyncWorker(dataDir.string(), mode, url, port, spawnErr)) {
+        if (!SpawnBootstrapResyncWorker(dataDir.string(), mode, url, localFile, expectedSha, port, spawnErr)) {
             {
                 LOCK(cs_phoenixState);
                 g_fResyncTriggered = false;
@@ -1630,6 +1693,89 @@ static std::string GetSelfExecutablePath()
     }
 #endif
     return "";
+}
+
+struct BlockIntervalSample {
+    int height;
+    int64_t blockTime;
+    int64_t intervalSec;
+    bool isPos;
+};
+
+static Object BuildBlockIntervalsObject()
+{
+    static const int64_t kTargetBlockSec = 64;
+    static const int64_t kWindowSec = 3600;
+    static const size_t kMaxSamples = 120;
+
+    std::vector<BlockIntervalSample> samples;
+    int tipHeight = 0;
+    int64_t tipTime = 0;
+
+    {
+        LOCK(cs_main);
+        const CBlockIndex* cur = pindexBest;
+        if (cur != NULL) {
+            tipHeight = cur->nHeight;
+            tipTime = cur->GetBlockTime();
+            int64_t cutoff = tipTime - kWindowSec;
+
+            while (cur != NULL && cur->pprev != NULL && samples.size() < kMaxSamples) {
+                int64_t t = cur->GetBlockTime();
+                if (!samples.empty() && t < cutoff) {
+                    break;
+                }
+                int64_t prevT = cur->pprev->GetBlockTime();
+                int64_t dt = t - prevT;
+                if (dt < 0) dt = 0;
+
+                BlockIntervalSample s;
+                s.height = cur->nHeight;
+                s.blockTime = t;
+                s.intervalSec = dt;
+                s.isPos = cur->IsProofOfStake();
+                samples.push_back(s);
+
+                cur = cur->pprev;
+            }
+        }
+    }
+
+    std::reverse(samples.begin(), samples.end());
+
+    Array arr;
+    int64_t sumSec = 0;
+    int64_t minSec = -1;
+    int64_t maxSec = -1;
+
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const BlockIntervalSample& s = samples[i];
+        sumSec += s.intervalSec;
+        if (minSec < 0 || s.intervalSec < minSec) minSec = s.intervalSec;
+        if (maxSec < 0 || s.intervalSec > maxSec) maxSec = s.intervalSec;
+
+        Object item;
+        item.push_back(Pair("h", s.height));
+        item.push_back(Pair("t", static_cast<boost::int64_t>(s.blockTime)));
+        item.push_back(Pair("dt", static_cast<boost::int64_t>(s.intervalSec)));
+        item.push_back(Pair("pos", s.isPos));
+        arr.push_back(item);
+    }
+
+    Object out;
+    out.push_back(Pair("targetSec", static_cast<boost::int64_t>(kTargetBlockSec)));
+    out.push_back(Pair("windowSec", static_cast<boost::int64_t>(kWindowSec)));
+    out.push_back(Pair("tipHeight", tipHeight));
+    out.push_back(Pair("tipTime", static_cast<boost::int64_t>(tipTime)));
+    out.push_back(Pair("count", static_cast<int>(samples.size())));
+    if (!samples.empty()) {
+        double avg = static_cast<double>(sumSec) / static_cast<double>(samples.size());
+        out.push_back(Pair("avgSec", avg));
+        out.push_back(Pair("minSec", static_cast<boost::int64_t>(minSec)));
+        out.push_back(Pair("maxSec", static_cast<boost::int64_t>(maxSec)));
+    }
+    out.push_back(Pair("intervals", arr));
+    return out;
 }
 
 static bool IsValidBootstrapHttpsUrl(const std::string& url)
@@ -2260,10 +2406,150 @@ static void LaunchFreshPhoenixInstance(const std::string& exePath, const boost::
 #endif
 }
 
+static bool IsValidLocalBootstrapArchivePath(const std::string& rawPath, std::string& errOut)
+{
+    if (rawPath.empty() || rawPath.size() > 1024) {
+        errOut = "Please select a local .tar.gz bootstrap archive file.";
+        return false;
+    }
+    for (size_t i = 0; i < rawPath.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(rawPath[i]);
+        if (c < 0x20 || c == '"' || c == '\0') {
+            errOut = "Invalid characters in local bootstrap file path.";
+            return false;
+        }
+    }
+    std::string low = ToLowerAscii(rawPath);
+    if (low.size() <= 7 || low.compare(low.size() - 7, 7, ".tar.gz") != 0) {
+        errOut = "Local bootstrap archive must be a .tar.gz file.";
+        return false;
+    }
+    boost::filesystem::path p(rawPath);
+    boost::system::error_code ec;
+    if (!boost::filesystem::exists(p, ec) || !boost::filesystem::is_regular_file(p, ec)) {
+        errOut = "Selected bootstrap file does not exist or cannot be read.";
+        return false;
+    }
+    boost::uintmax_t sz = boost::filesystem::file_size(p, ec);
+    if (ec || sz < 1024) {
+        errOut = "Selected bootstrap archive appears empty or unreadable.";
+        return false;
+    }
+    return true;
+}
+
+static bool FindSiblingSha256File(
+    const boost::filesystem::path& archivePath,
+    boost::filesystem::path& shaOut,
+    std::string& hexOut)
+{
+    std::vector<boost::filesystem::path> candidates;
+    std::string full = archivePath.string();
+    std::string low = ToLowerAscii(full);
+    if (low.size() > 7 && low.compare(low.size() - 7, 7, ".tar.gz") == 0) {
+        candidates.push_back(boost::filesystem::path(full.substr(0, full.size() - 7) + ".sha256"));
+    }
+    candidates.push_back(boost::filesystem::path(full + ".sha256"));
+
+    boost::system::error_code ec;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (!boost::filesystem::is_regular_file(candidates[i], ec) || ec) continue;
+        std::ifstream ifs(candidates[i].string().c_str(), std::ios::in | std::ios::binary);
+        if (!ifs.good()) continue;
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        std::string parsedHex;
+        if (ParseExpectedSha256Hex(oss.str(), parsedHex)) {
+            shaOut = candidates[i];
+            hexOut = parsedHex;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool PickLocalBootstrapArchiveFile(std::string& pathOut, std::string& errOut)
+{
+    pathOut.clear();
+    errOut.clear();
+#ifdef WIN32
+    typedef BOOL (WINAPI *PFN_GetOpenFileNameW)(LPOPENFILENAMEW);
+    HMODULE hComDlg = LoadLibraryA("comdlg32.dll");
+    if (!hComDlg) {
+        errOut = "Could not load Windows file dialog (comdlg32.dll). Paste the file path manually.";
+        return false;
+    }
+    PFN_GetOpenFileNameW pfnOpen =
+        reinterpret_cast<PFN_GetOpenFileNameW>(GetProcAddress(hComDlg, "GetOpenFileNameW"));
+    if (!pfnOpen) {
+        FreeLibrary(hComDlg);
+        errOut = "Windows file picker unavailable. Paste the file path manually.";
+        return false;
+    }
+
+    wchar_t fileBuf[4096];
+    std::memset(fileBuf, 0, sizeof(fileBuf));
+
+    OPENFILENAMEW ofn;
+    std::memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = NULL;
+    ofn.lpstrFilter = L"XCCX Bootstrap Archive (*.tar.gz)\0*.tar.gz\0All Files (*.*)\0*.*\0";
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(fileBuf) / sizeof(fileBuf[0]));
+    ofn.lpstrTitle = L"Select XCCX Core Bootstrap Archive (.tar.gz)";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_HIDEREADONLY;
+
+    BOOL ok = pfnOpen(&ofn);
+    FreeLibrary(hComDlg);
+    if (!ok) {
+        // User clicked Cancel
+        return false;
+    }
+
+    int needed = WideCharToMultiByte(CP_ACP, 0, fileBuf, -1, NULL, 0, NULL, NULL);
+    if (needed <= 1) {
+        errOut = "Could not decode selected file path.";
+        return false;
+    }
+    std::vector<char> mbBuf(static_cast<size_t>(needed), 0);
+    WideCharToMultiByte(CP_ACP, 0, fileBuf, -1, &mbBuf[0], needed, NULL, NULL);
+    pathOut = std::string(&mbBuf[0]);
+    return !pathOut.empty();
+#elif defined(__APPLE__)
+    std::vector<std::string> args;
+    args.push_back("-e");
+    args.push_back("POSIX path of (choose file with prompt \"Select XCCX Core Bootstrap Archive (.tar.gz)\")");
+    std::string out;
+    int code = -1;
+    if (RunToolSync("osascript", args, true, out, code, NULL) && code == 0) {
+        pathOut = TrimAscii(out);
+        return !pathOut.empty();
+    }
+    return false;
+#else
+    std::vector<std::string> args;
+    args.push_back("--file-selection");
+    args.push_back("--title=Select XCCX Core Bootstrap Archive (.tar.gz)");
+    args.push_back("--file-filter=Bootstrap Archives (*.tar.gz) | *.tar.gz");
+    std::string out;
+    int code = -1;
+    if (RunToolSync("zenity", args, true, out, code, NULL) && code == 0) {
+        pathOut = TrimAscii(out);
+        return !pathOut.empty();
+    }
+    errOut = "Native file picker unavailable on this system. Please paste the full path to the .tar.gz file.";
+    return false;
+#endif
+}
+
 static bool SpawnBootstrapResyncWorker(
     const std::string& dataDir,
     const std::string& mode,
     const std::string& url,
+    const std::string& localFile,
+    const std::string& expectedSha,
     int port,
     std::string& errOut)
 {
@@ -2284,6 +2570,8 @@ static bool SpawnBootstrapResyncWorker(
     std::string dirArg = "-phoenixbootstrapdir=" + dataDir;
     std::string modeArg = "-phoenixbootstrapmode=" + mode;
     std::string urlArg = "-phoenixbootstrapurl=" + url;
+    std::string fileArg = "-phoenixbootstrapfile=" + localFile;
+    std::string shaArg = "-phoenixbootstrapsha=" + expectedSha;
 
 #ifdef WIN32
     std::ostringstream cmd;
@@ -2294,6 +2582,12 @@ static bool SpawnBootstrapResyncWorker(
         << " " << QuoteWinArg(portArg.str());
     if (!url.empty()) {
         cmd << " " << QuoteWinArg(urlArg);
+    }
+    if (!localFile.empty()) {
+        cmd << " " << QuoteWinArg(fileArg);
+    }
+    if (!expectedSha.empty()) {
+        cmd << " " << QuoteWinArg(shaArg);
     }
     std::string cmdStr = cmd.str();
     std::vector<char> cmdBuf(cmdStr.begin(), cmdStr.end());
@@ -2336,6 +2630,12 @@ static bool SpawnBootstrapResyncWorker(
         if (!url.empty()) {
             argv.push_back(const_cast<char*>(urlArg.c_str()));
         }
+        if (!localFile.empty()) {
+            argv.push_back(const_cast<char*>(fileArg.c_str()));
+        }
+        if (!expectedSha.empty()) {
+            argv.push_back(const_cast<char*>(shaArg.c_str()));
+        }
         argv.push_back(NULL);
         execv(exePath.c_str(), &argv[0]);
         _exit(127);
@@ -2355,6 +2655,8 @@ static void RunPhoenixBootstrapWorker()
     std::string dataDirStr = GetArg("-phoenixbootstrapdir", "");
     std::string mode = ToLowerAscii(GetArg("-phoenixbootstrapmode", "bootstrap"));
     std::string url = GetArg("-phoenixbootstrapurl", "");
+    std::string localFileStr = GetArg("-phoenixbootstrapfile", "");
+    std::string explicitSha = GetArg("-phoenixbootstrapsha", "");
     int port = static_cast<int>(GetArg("-phoenixbootstrapport", 33180));
     if (port < 1024 || port > 65000) port = 33180;
 
@@ -2366,7 +2668,14 @@ static void RunPhoenixBootstrapWorker()
 
     g_nWorkerPort = port;
     g_fWorkerHttpStop = false;
-    WriteBootstrapStatusFile(dataDir, "downloading", 0.0, -1, -1, -1, "Waiting for XCCX daemon to flush wallet.dat and stop cleanly...");
+    WriteBootstrapStatusFile(
+        dataDir,
+        mode == "local" ? "verifying" : "downloading",
+        0.0,
+        -1,
+        -1,
+        -1,
+        "Waiting for XCCX daemon to flush wallet.dat and stop cleanly...");
 
     // 1. Wait cleanly for parent daemon exit (NEVER force-kill!)
     long parentPid = std::strtol(pidStr.c_str(), NULL, 10);
@@ -2412,6 +2721,14 @@ static void RunPhoenixBootstrapWorker()
     bool success = false;
     std::string finalMsg;
 
+#ifdef WIN32
+    std::string curlTool = GetWinSystemToolPath("curl.exe");
+    std::string tarTool = GetWinSystemToolPath("tar.exe");
+#else
+    std::string curlTool = "curl";
+    std::string tarTool = "tar";
+#endif
+
     if (mode == "p2p") {
         WriteBootstrapStatusFile(dataDir, "extracting", 50.0, -1, -1, -1, "Removing old blk*.dat and txleveldb/ (wallet.dat preserved)...");
         std::string delErr;
@@ -2421,16 +2738,75 @@ static void RunPhoenixBootstrapWorker()
             success = true;
             finalMsg = "Old block data cleared (wallet.dat preserved). Restarting XCCX for clean P2P resync...";
         }
+    } else if (mode == "local") {
+        std::string localErr;
+        if (!IsValidLocalBootstrapArchivePath(localFileStr, localErr)) {
+            finalMsg = localErr + " Existing block data was preserved.";
+        } else {
+            boost::filesystem::path localPath(localFileStr);
+            int64_t totalBytes = static_cast<int64_t>(boost::filesystem::file_size(localPath, ec));
+            std::string expectedHex;
+            bool verifySha = false;
+
+            if (!explicitSha.empty() && ParseExpectedSha256Hex(explicitSha, expectedHex)) {
+                verifySha = true;
+            } else {
+                boost::filesystem::path siblingSha;
+                if (FindSiblingSha256File(localPath, siblingSha, expectedHex)) {
+                    verifySha = true;
+                }
+            }
+
+            bool shaPassed = true;
+            if (verifySha) {
+                WriteBootstrapStatusFile(dataDir, "verifying", 0.0, 0, totalBytes, -1, "Verifying local archive SHA-256 checksum before touching old block data...");
+                std::string actualHex;
+                if (!ComputeFileSha256Hex(localPath, dataDir, actualHex) || actualHex != expectedHex) {
+                    shaPassed = false;
+                    finalMsg = "Local bootstrap SHA-256 checksum mismatch! Existing block data was preserved.";
+                }
+            }
+
+            if (shaPassed) {
+                WriteBootstrapStatusFile(dataDir, "verifying", 90.0, totalBytes, totalBytes, -1, "Inspecting local archive contents (blocking any non-block paths)...");
+                std::vector<std::string> listArgs;
+                listArgs.push_back("-tzf");
+                listArgs.push_back(localPath.string());
+                std::string tarListing;
+                int listCode = -1;
+                std::string listErr;
+                if (!RunToolSync(tarTool, listArgs, true, tarListing, listCode, NULL) || listCode != 0) {
+                    finalMsg = "Could not inspect local .tar.gz archive (corrupt or invalid gzip/tar). Existing block data was preserved.";
+                } else if (!ValidateBootstrapTarListing(tarListing, listErr)) {
+                    finalMsg = listErr;
+                } else {
+                    WriteBootstrapStatusFile(dataDir, "extracting", 15.0, -1, -1, -1, "Removing old blk*.dat and txleveldb/ (wallet.dat preserved)...");
+                    std::string delErr;
+                    if (!DeleteOldBlockDataOnly(dataDir, delErr)) {
+                        finalMsg = delErr;
+                    } else {
+                        WriteBootstrapStatusFile(dataDir, "extracting", 45.0, -1, -1, -1, "Extracting verified local bootstrap archive into data directory...");
+                        std::string dummyOut;
+                        std::vector<std::string> extArgs;
+                        extArgs.push_back("-xzf");
+                        extArgs.push_back(localPath.string());
+                        extArgs.push_back("-C");
+                        extArgs.push_back(dataDir.string());
+                        int extCode = -1;
+                        if (!RunToolSync(tarTool, extArgs, false, dummyOut, extCode, NULL) || extCode != 0) {
+                            finalMsg = "Local bootstrap extraction failed (tar error). Daemon will restart and recover via P2P.";
+                        } else {
+                            boost::filesystem::remove(dataDir / "txleveldb" / "LOCK", ec);
+                            success = true;
+                            finalMsg = "Local bootstrap resync complete! Restarting XCCX PhoeniX wallet...";
+                        }
+                    }
+                }
+            }
+        }
     } else if (!IsValidBootstrapHttpsUrl(url)) {
         finalMsg = "Invalid bootstrap URL. Existing block data was preserved.";
     } else {
-#ifdef WIN32
-        std::string curlTool = GetWinSystemToolPath("curl.exe");
-        std::string tarTool = GetWinSystemToolPath("tar.exe");
-#else
-        std::string curlTool = "curl";
-        std::string tarTool = "tar";
-#endif
         std::string shaUrl = url.substr(0, url.size() - 7) + ".sha256";
         std::string dummyOut;
         int exitCode = -1;
@@ -2481,7 +2857,7 @@ static void RunPhoenixBootstrapWorker()
             progCtx.expectedBytes = expectedBytes;
             progCtx.startedAt = GetTime();
 
-            WriteBootstrapStatusFile(dataDir, "downloading", 2.0, 0, expectedBytes, -1, "Downloading verified bootstrap archive...");
+            WriteBootstrapStatusFile(dataDir, "downloading", 2.0, 0, expectedBytes, -1, "Downloading verified Core Full Bootstrap archive...");
             std::vector<std::string> dlArgs;
             dlArgs.push_back("-fsSL");
             dlArgs.push_back("--connect-timeout");

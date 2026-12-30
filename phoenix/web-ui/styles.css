@@ -1212,6 +1212,105 @@ code {
   font-weight: 600;
 }
 
+/* Compact Half-Height 1-Hour Block Time Intervals Chart */
+.block-intervals-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 9px 16px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bi-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  line-height: 1.2;
+}
+
+.bi-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bi-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bi-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.bi-hover {
+  font-size: 11px;
+  color: var(--accent);
+}
+
+.bi-stats {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.bi-avg {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.bi-plot-wrap {
+  position: relative;
+  width: 100%;
+  height: 30px;
+  display: flex;
+  align-items: center;
+}
+
+.bi-svg {
+  display: block;
+  width: 100%;
+  height: 30px;
+  overflow: visible;
+}
+
+.bi-bar {
+  fill: #14b8a6;
+  transition: opacity 90ms ease;
+  cursor: default;
+}
+
+.bi-bar.is-slow {
+  fill: #f59e0b;
+}
+
+.bi-bar:hover {
+  opacity: 0.78;
+}
+
+.bi-target-line {
+  stroke: rgba(255, 255, 255, 0.22);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+  pointer-events: none;
+}
+
+.bi-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 /* Animated Sync Progress & Catch-Up ETA Card */
 .sync-card {
   background: var(--bg-surface);
@@ -1591,6 +1690,30 @@ code {
 .resync-option-note {
   font-size: 12px;
   color: var(--text-muted);
+}
+
+.resync-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.resync-file-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.resync-file-row .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.resync-local-meta.is-ok {
+  color: var(--accent);
+}
+
+.resync-sub-label {
+  margin-top: 10px;
 }
 
 .resync-progress-box {
