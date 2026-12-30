@@ -2118,9 +2118,14 @@
               const etaStr =
                 typeof bs.etaSec === 'number' && bs.etaSec > 0 ? `ETA ${fmtDuration(bs.etaSec)}` : bs.phase === 'ready' ? 'Restarting…' : 'Active';
               if (bs.phase === 'ready') {
-                setResyncProgressUI('ready', 100, bs.message || 'Bootstrap resync complete! Restarting PhoeniX…', 'Complete', true, false);
+                setResyncProgressUI('ready', 100, bs.message || 'Bootstrap resync complete! Switching to fresh wallet window…', 'Complete', true, false);
                 window.clearInterval(resyncPollTimer);
                 resyncPollTimer = null;
+                window.setTimeout(() => {
+                  try {
+                    window.close();
+                  } catch (_e) {}
+                }, 1200);
               } else if (bs.phase === 'error') {
                 setResyncProgressUI('error', 100, bs.message || 'Bootstrap failed; old blocks preserved.', 'Restarting…', true, true);
                 window.clearInterval(resyncPollTimer);

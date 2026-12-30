@@ -42,6 +42,7 @@
 #include "init.h"
 #include "main.h"
 #include "sync.h"
+#include "ui_interface.h"
 #include "util.h"
 
 #include <openssl/rand.h>
@@ -52,6 +53,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <map>
 #include <set>
@@ -91,6 +93,212 @@ static int64_t g_nBootIssuedAt = 0;
 static std::map<std::string, std::string> g_mapLabels;
 static bool g_fLabelsLoaded = false;
 static bool g_fResyncTriggered = false;
+
+#ifdef WIN32
+static boost::signals2::connection g_connSplashMessage;
+static boost::signals2::connection g_connSplashProgress;
+static boost::signals2::connection g_connWin32MsgBox;
+static bool g_fPortBindAlertShown = false;
+
+static void OnPhoenixSplashInitMessage(const std::string& message)
+{
+    UpdatePhoenixWin32SplashMessage(message);
+}
+
+static void OnPhoenixSplashInitProgress(int nProgress)
+{
+    UpdatePhoenixWin32SplashProgress(nProgress);
+}
+
+static void OnPhoenixWin32MessageBox(const std::string& message, const std::string& caption, int style)
+{
+    StopPhoenixWin32Splash();
+
+    std::string lower = message;
+    for (size_t i = 0; i < lower.size(); ++i) {
+        lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(lower[i])));
+    }
+
+    bool isBindErr = (lower.find("unable to bind to") != std::string::npos);
+    bool isListenErr = (lower.find("failed to listen on any port") != std::string::npos);
+    bool isLockErr = (lower.find("cannot obtain a lock on data directory") != std::string::npos);
+
+    // Avoid showing two consecutive alerts for the same port conflict (Bind() + Failed to listen)
+    if (isListenErr && g_fPortBindAlertShown) {
+        return;
+    }
+
+    std::string title = caption.empty() ? "XCCX PhoeniX - Startup Error" : ("XCCX PhoeniX - " + caption);
+    std::string body = message;
+    bool isWarning = ((style & CClientUIInterface::ICON_WARNING) != 0) &&
+                     ((style & CClientUIInterface::ICON_ERROR) == 0);
+
+    if (isBindErr || isListenErr) {
+        g_fPortBindAlertShown = true;
+        title = "XCCX PhoeniX - Port Conflict Detected";
+        body =
+            "Another BlockChainCoinX wallet (such as Core Qt) is already using the P2P network port on this computer.\n\n"
+            "Details:\n" + message + "\n\n"
+            "How to resolve:\n"
+            "  - Close the other BlockChainCoinX wallet and relaunch PhoeniX, OR\n"
+            "  - Launch PhoeniX with -listen=0 to run alongside Core Qt using outbound peers, OR\n"
+            "  - Set a different port with -port=<number> in blockchaincoinx.conf.";
+        isWarning = false;
+    } else if (isLockErr) {
+        title = "XCCX PhoeniX - Data Directory Locked";
+        body =
+            message + "\n\n"
+            "If you just closed PhoeniX, wait a few seconds for wallet.dat to finish flushing and try again.";
+        isWarning = true;
+    }
+
+    ShowPhoenixWin32Alert(title, body, isWarning);
+}
+
+static bool ProbePhoenixP2PPortConflict(const boost::filesystem::path& dataDir)
+{
+    bool listenEnabled = true;
+    bool isTestNet = GetBoolArg("-testnet", false);
+    int port = isTestNet ? 43090 : 33090;
+
+    // Respect blockchaincoinx.conf settings (listen=0, connect=..., proxy=..., port=..., testnet=1)
+    boost::filesystem::path confPath = dataDir / GetArg("-conf", "blockchaincoinx.conf");
+    std::ifstream ifs(confPath.string().c_str());
+    if (ifs.good()) {
+        std::string line;
+        while (std::getline(ifs, line)) {
+            size_t hashPos = line.find('#');
+            if (hashPos != std::string::npos) line.erase(hashPos);
+            size_t eqPos = line.find('=');
+            if (eqPos == std::string::npos) continue;
+
+            std::string key = line.substr(0, eqPos);
+            std::string val = line.substr(eqPos + 1);
+            // Trim ASCII whitespace
+            while (!key.empty() && std::isspace(static_cast<unsigned char>(key[0]))) key.erase(0, 1);
+            while (!key.empty() && std::isspace(static_cast<unsigned char>(key[key.size() - 1]))) key.erase(key.size() - 1);
+            while (!val.empty() && std::isspace(static_cast<unsigned char>(val[0]))) val.erase(0, 1);
+            while (!val.empty() && std::isspace(static_cast<unsigned char>(val[val.size() - 1]))) val.erase(val.size() - 1);
+            for (size_t i = 0; i < key.size(); ++i) {
+                key[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(key[i])));
+            }
+
+            if (key == "testnet" && !mapArgs.count("-testnet") && (val == "1" || val == "true")) {
+                isTestNet = true;
+                port = 43090;
+            } else if (key == "listen" && (val == "0" || val == "false")) {
+                listenEnabled = false;
+            } else if ((key == "connect" || key == "proxy") && !val.empty()) {
+                listenEnabled = false;
+            } else if (key == "port") {
+                int p = std::atoi(val.c_str());
+                if (p > 0 && p <= 65535) port = p;
+            }
+        }
+    }
+
+    if (mapArgs.count("-bind") && !mapMultiArgs["-bind"].empty()) {
+        // Explicit -bind address: let AppInit2 handle and report via OnPhoenixWin32MessageBox
+        return true;
+    }
+    if (mapArgs.count("-connect") || mapArgs.count("-proxy")) {
+        listenEnabled = false;
+    }
+    if (mapArgs.count("-listen")) {
+        listenEnabled = GetBoolArg("-listen", true);
+    }
+    if (mapArgs.count("-port")) {
+        port = static_cast<int>(GetArg("-port", port));
+    }
+
+    if (!listenEnabled || port <= 0 || port > 65535) {
+        return true;
+    }
+
+    WSADATA wsadata;
+    if (WSAStartup(MAKEWORD(2, 2), &wsadata) != 0) {
+        return true;
+    }
+
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) {
+        return true;
+    }
+
+    struct sockaddr_in addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(static_cast<unsigned short>(port));
+
+    bool inUse = false;
+    if (::bind(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err == WSAEADDRINUSE || err == WSAEACCES) {
+            inUse = true;
+        }
+    }
+    closesocket(s);
+
+    if (!inUse) {
+        return true;
+    }
+
+    if (ConfirmPhoenixWin32PortConflict(port)) {
+        mapArgs["-listen"] = "0";
+        return true;
+    }
+    return false;
+}
+
+static void StartPhoenixStartupSplashIfEnabled(bool fDefaultUi, const boost::filesystem::path& dataDir)
+{
+    if (mapArgs.count("-?") || mapArgs.count("--help")) {
+        return;
+    }
+    if (!GetBoolArg("-phoenixui", fDefaultUi)) {
+        return;
+    }
+    if (GetBoolArg("-phoenixnobrowser", false)) {
+        return;
+    }
+
+    // Always connect the native Win32 alert handler so -mwindows builds NEVER fail silently
+    g_fPortBindAlertShown = false;
+    if (!g_connWin32MsgBox.connected()) {
+        g_connWin32MsgBox = uiInterface.ThreadSafeMessageBox.connect(&OnPhoenixWin32MessageBox, boost::signals2::at_front);
+    }
+
+    // Pre-flight check for P2P port conflict (e.g. Core Qt already running on 33090)
+    if (!ProbePhoenixP2PPortConflict(dataDir)) {
+        g_connWin32MsgBox.disconnect();
+        ExitProcess(0);
+    }
+
+    if (GetBoolArg("-min", false) || !GetBoolArg("-splash", true)) {
+        return;
+    }
+    if (kPhoenixSplashPngSize == 0) {
+        return;
+    }
+    if (StartPhoenixWin32Splash(kPhoenixSplashPngData, kPhoenixSplashPngSize)) {
+        g_connSplashMessage = uiInterface.InitMessage.connect(&OnPhoenixSplashInitMessage);
+        g_connSplashProgress = uiInterface.InitProgress.connect(&OnPhoenixSplashInitProgress);
+    }
+}
+
+static void ClosePhoenixStartupSplash()
+{
+    g_connSplashMessage.disconnect();
+    g_connSplashProgress.disconnect();
+    StopPhoenixWin32Splash();
+}
+
+static void DisconnectPhoenixWin32Alerts()
+{
+    g_connWin32MsgBox.disconnect();
+}
+#endif
 
 static const char* kDefaultCoreBootstrapUrl =
     "https://139.180.174.204/bootstrap/xccx-core-latest.tar.gz";
@@ -2357,6 +2565,37 @@ static bool DeleteOldBlockDataOnly(const boost::filesystem::path& dataDir, std::
     return true;
 }
 
+#ifdef WIN32
+static BOOL CALLBACK EnumCloseOldPhoenixWindowProc(HWND hwnd, LPARAM /*lParam*/)
+{
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    wchar_t className[64];
+    std::memset(className, 0, sizeof(className));
+    if (GetClassNameW(hwnd, className, 63) <= 0) return TRUE;
+    if (std::wcscmp(className, L"Chrome_WidgetWin_1") != 0) return TRUE;
+
+    wchar_t title[256];
+    std::memset(title, 0, sizeof(title));
+    if (GetWindowTextW(hwnd, title, 255) <= 0) return TRUE;
+
+    // Match ONLY the dedicated chromeless PhoeniX --app= window (never a multi-tab browser window)
+    if (std::wcsstr(title, L"BlockChainCoinX Local Wallet") != NULL &&
+        std::wcsstr(title, L"Microsoft Edge") == NULL &&
+        std::wcsstr(title, L"Google Chrome") == NULL &&
+        std::wcsstr(title, L"Brave") == NULL) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    return TRUE;
+}
+
+static void CloseOldPhoenixAppWindows()
+{
+    EnumWindows(EnumCloseOldPhoenixWindowProc, 0);
+}
+#else
+static void CloseOldPhoenixAppWindows() {}
+#endif
+
 static void LaunchFreshPhoenixInstance(const std::string& exePath, const boost::filesystem::path& dataDir, int port)
 {
     if (exePath.empty()) return;
@@ -2927,6 +3166,12 @@ static void RunPhoenixBootstrapWorker()
     SleepMs(1800);
     StopWorkerHttpServer();
 
+    // Close the stale chromeless app window on successful bootstrap so only the fresh window stays open
+    if (success) {
+        CloseOldPhoenixAppWindows();
+        SleepMs(250);
+    }
+
     // 5. Restart blockchaincoinx.exe cleanly so the wallet comes right back up
     LaunchFreshPhoenixInstance(exePath, dataDir, port);
 }
@@ -2974,9 +3219,20 @@ bool ConfigurePortableDataDir(bool fDefaultPortable)
 
     g_fPortableActive = false;
     if (mapArgs.count("-datadir")) {
+#ifdef WIN32
+        if (GetBoolArg("-phoenixui", fDefaultPortable) && !GetBoolArg("-phoenixnobrowser", false)) {
+            if (TryReopenExistingPhoenixInstance(mapArgs["-datadir"])) {
+                ExitProcess(0);
+            }
+        }
+        StartPhoenixStartupSplashIfEnabled(fDefaultPortable, boost::filesystem::path(mapArgs["-datadir"]));
+#endif
         return false;
     }
     if (!GetBoolArg("-portable", fDefaultPortable)) {
+#ifdef WIN32
+        StartPhoenixStartupSplashIfEnabled(fDefaultPortable, GetDefaultDataDir());
+#endif
         return false;
     }
 
@@ -2998,11 +3254,24 @@ bool ConfigurePortableDataDir(bool fDefaultPortable)
     if (ec || !boost::filesystem::is_directory(targetDir)) {
         fprintf(stderr, "  [!] Warning: could not create data folder %s (%s)\n",
                 targetDir.string().c_str(), ec.message().c_str());
+#ifdef WIN32
+        if (GetBoolArg("-phoenixui", fDefaultPortable) && !GetBoolArg("-phoenixnobrowser", false)) {
+            ShowPhoenixWin32Alert(
+                "XCCX PhoeniX - Cannot Create Data Folder",
+                "Could not create wallet data folder:\n" + targetDir.string() +
+                "\n\nReason: " + ec.message() +
+                "\n\nCheck folder permissions or move blockchaincoinx.exe to a writable drive/folder.",
+                false);
+        }
+#endif
         return false;
     }
 
     mapArgs["-datadir"] = targetDir.string();
     g_fPortableActive = isPortable;
+#ifdef WIN32
+    StartPhoenixStartupSplashIfEnabled(fDefaultPortable, targetDir);
+#endif
     return true;
 }
 
@@ -3057,6 +3326,16 @@ bool StartPhoenixUI()
 
     if (listenSock == INVALID_SOCKET) {
         fprintf(stderr, "  [!] PhoeniX UI: failed to bind 127.0.0.1:%d-%d\n", basePort, basePort + 19);
+#ifdef WIN32
+        ClosePhoenixStartupSplash();
+        if (!GetBoolArg("-phoenixnobrowser", false)) {
+            std::ostringstream msg;
+            msg << "Could not bind any local PhoeniX UI port on 127.0.0.1:"
+                << basePort << "-" << (basePort + 19) << ".\n\n"
+                << "Close other PhoeniX instances or launch with -phoenixport=<port>.";
+            ShowPhoenixWin32Alert("XCCX PhoeniX - Local UI Port Unavailable", msg.str(), false);
+        }
+#endif
         return false;
     }
 
@@ -3078,6 +3357,15 @@ bool StartPhoenixUI()
         closesocket(listenSock);
         LOCK(cs_phoenixState);
         g_hListenSocket = INVALID_SOCKET;
+#ifdef WIN32
+        ClosePhoenixStartupSplash();
+        if (!GetBoolArg("-phoenixnobrowser", false)) {
+            ShowPhoenixWin32Alert(
+                "XCCX PhoeniX - UI Startup Failed",
+                "Failed to start the embedded local wallet UI listener thread.",
+                false);
+        }
+#endif
         return false;
     }
 
@@ -3096,8 +3384,15 @@ bool StartPhoenixUI()
         if (!StartPhoenixWin32Window(launchUrl, GetDataDir().string(), &OpenSystemBrowser, &IssueFreshLaunchUrl)) {
             OpenSystemBrowser(launchUrl);
         }
+        // Let the user briefly see 100% Done loading as the browser window comes up, then close splash
+        Sleep(250);
+        ClosePhoenixStartupSplash();
 #else
         OpenSystemBrowser(launchUrl);
+#endif
+    } else {
+#ifdef WIN32
+        ClosePhoenixStartupSplash();
 #endif
     }
     return true;
@@ -3107,6 +3402,8 @@ void StopPhoenixUI()
 {
     g_fPhoenixStop = true;
 #ifdef WIN32
+    ClosePhoenixStartupSplash();
+    DisconnectPhoenixWin32Alerts();
     StopPhoenixWin32Window();
 #endif
     SOCKET s = INVALID_SOCKET;
