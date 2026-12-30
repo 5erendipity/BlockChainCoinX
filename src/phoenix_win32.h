@@ -9,17 +9,50 @@
 
 #ifdef WIN32
 
-typedef void (*PhoenixFallbackBrowserFn)(const std::string& url);
+typedef void (*PhoenixOpenBrowserFn)(const std::string& url);
+typedef std::string (*PhoenixIssueUrlFn)(void);
 
-// Launches a self-contained native Win32 window hosting Windows' built-in
-// WebView2 runtime (zero external WebView2Loader.dll, zero Edge browser window).
-// If WebView2 is unavailable on the host OS, invokes fallbackFn(url).
+/**
+ * Resolves the safest data directory for standalone Windows PhoeniX launches:
+ *  - Uses adjacent <exeDir>\data when on a removable USB drive, when <exeDir>\data
+ *    already exists, or when in a normal dedicated folder (including USB SSDs).
+ *  - Guards against running loose from Desktop, Downloads, Temp, or OneDrive-synced
+ *    folders: offers to exit cleanly so the user can move blockchaincoinx.exe to an
+ *    encrypted USB drive, or safely store data in %LOCALAPPDATA%\BlockChainCoinX-PhoeniX
+ *    (outside OneDrive and isolated from %APPDATA%\blockchaincoinx).
+ *
+ * Returns false if the user chose to exit cleanly to relocate the executable.
+ */
+bool ResolvePhoenixWindowsDataDir(
+    const std::string& exeDir,
+    std::string& outDataDir,
+    bool& outIsPortable);
+
+/**
+ * Checks whether another PhoeniX instance is already running for dataDir.
+ * If found, signals that instance to reopen the wallet in the default browser
+ * with a fresh launch token and returns true so the duplicate launch can exit
+ * cleanly before touching txleveldb/LOCK.
+ */
+bool TryReopenExistingPhoenixInstance(const std::string& dataDir);
+
+/**
+ * Starts the lightweight native Win32 system tray controller for PhoeniX
+ * (zero WebView2, zero external DLLs) and opens the default browser to url.
+ *
+ * Provides:
+ *  - Native tray icon ("XCCX PhoeniX - Running (Do NOT Unplug USB)").
+ *  - Left-click / "Open Wallet in Browser" to reopen the UI with a fresh launch token.
+ *  - Right-click "Safe Shutdown (Flush & Eject USB)" invoking StartShutdown().
+ *  - Graceful StartShutdown() on Windows logoff/shutdown (WM_QUERYENDSESSION).
+ */
 bool StartPhoenixWin32Window(
     const std::string& url,
-    const std::string& userDataDir,
-    PhoenixFallbackBrowserFn fallbackFn);
+    const std::string& dataDir,
+    PhoenixOpenBrowserFn openBrowserFn,
+    PhoenixIssueUrlFn issueUrlFn = NULL);
 
-// Closes the native Win32 window cleanly during daemon shutdown.
+/** Removes the tray icon and closes the native tray thread cleanly during daemon shutdown. */
 void StopPhoenixWin32Window();
 
 #endif // WIN32

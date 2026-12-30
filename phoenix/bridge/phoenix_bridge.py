@@ -45,6 +45,8 @@ ALLOWED_RPCS = frozenset({
     "getpeerinfo",
     "getblockcount",
     "getblockhash",
+    "getbestblockhash",
+    "getblock",
     "listtransactions",
     "gettransaction",
     "listreceivedbyaddress",
@@ -207,6 +209,54 @@ def save_labels(labels_path: Path, labels: dict[str, str]) -> None:
     os.replace(str(tmp_path), str(labels_path))
 
 
+VALID_BOOTSTRAP_PHASES = frozenset({
+    "downloading",
+    "verifying",
+    "extracting",
+    "p2p_fallback",
+    "ready",
+    "error",
+})
+
+
+def load_bootstrap_status(status_path: Path) -> dict[str, Any] | None:
+    """Read optional launcher bootstrap telemetry from datadir/phoenix-bootstrap-status.json."""
+    if not status_path.is_file():
+        return None
+    try:
+        if status_path.stat().st_size > 8192:
+            return None
+        raw = json.loads(status_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None
+        phase = str(raw.get("phase") or "").strip().lower()
+        if phase not in VALID_BOOTSTRAP_PHASES:
+            return None
+
+        def _num(key: str) -> float | None:
+            val = raw.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                return float(val)
+            return None
+
+        pct = _num("percent")
+        if pct is not None:
+            pct = max(0.0, min(100.0, pct))
+        msg_raw = str(raw.get("message") or "")
+        message = "".join(ch for ch in msg_raw.strip() if ord(ch) >= 32 and ord(ch) != 127)[:160]
+        return {
+            "phase": phase,
+            "percent": pct,
+            "bytesDone": _num("bytesDone"),
+            "bytesTotal": _num("bytesTotal"),
+            "etaSec": _num("etaSec"),
+            "message": message,
+            "updatedAt": _num("updatedAt"),
+        }
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+
+
 def build_handler(
     web_ui_dir: Path,
     rpc: RpcClient,
@@ -222,6 +272,7 @@ def build_handler(
     web_root_real = os.path.realpath(str(web_ui_dir))
     boot_state = {"consumed": False}
     labels_path = datadir / "phoenix-labels.json"
+    bootstrap_status_path = datadir / "phoenix-bootstrap-status.json"
     labels_lock = threading.Lock()
     labels_cache = load_labels(labels_path)
 
@@ -437,8 +488,35 @@ def build_handler(
                     "datadir": str(datadir),
                     "portable": portable,
                     "embedded": False,
+                    "requiresEncryption": True,
+                    "bootstrapStatus": load_bootstrap_status(bootstrap_status_path),
                     "labels": snapshot,
                 })
+                return
+
+            if path_only == "/api/wallet/encrypt":
+                if body.get("confirm") is not True:
+                    self._send_json(400, {"error": "Explicit confirmation is required to encrypt wallet.dat."})
+                    return
+                passphrase = body.get("passphrase")
+                if not isinstance(passphrase, str):
+                    self._send_json(400, {"error": "Passphrase must be a string."})
+                    return
+                if len(passphrase) < 8 or len(passphrase) > 256:
+                    self._send_json(400, {"error": "Passphrase must be between 8 and 256 characters."})
+                    return
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in passphrase):
+                    self._send_json(400, {"error": "Passphrase contains unsupported control characters."})
+                    return
+                try:
+                    res = rpc.call("encryptwallet", [passphrase])
+                except RuntimeError as exc:
+                    self._send_json(502, {"error": str(exc)})
+                    return
+                msg = str(res) if isinstance(res, str) and res.strip() else (
+                    "Wallet encrypted. Daemon is flushing and stopping safely — reopen PhoeniX to unlock."
+                )
+                self._send_json(200, {"ok": True, "restarting": True, "message": msg})
                 return
 
             if path_only == "/api/labels":

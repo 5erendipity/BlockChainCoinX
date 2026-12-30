@@ -25,6 +25,8 @@ const ALLOWED_RPCS = new Set([
   'getpeerinfo',
   'getblockcount',
   'getblockhash',
+  'getbestblockhash',
+  'getblock',
   'listtransactions',
   'gettransaction',
   'listreceivedbyaddress',
@@ -312,6 +314,47 @@ function saveLabels(labelsPath, labels) {
   fs.renameSync(tmpPath, labelsPath);
 }
 
+const VALID_BOOTSTRAP_PHASES = new Set([
+  'downloading',
+  'verifying',
+  'extracting',
+  'p2p_fallback',
+  'ready',
+  'error',
+]);
+
+function loadBootstrapStatus(statusPath) {
+  if (!fs.existsSync(statusPath)) return null;
+  try {
+    const stat = fs.statSync(statusPath);
+    if (!stat.isFile() || stat.size > 8192) return null;
+    const raw = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const phase = String(raw.phase || '').trim().toLowerCase();
+    if (!VALID_BOOTSTRAP_PHASES.has(phase)) return null;
+    const num = (key) => {
+      const v = raw[key];
+      return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null;
+    };
+    const pct = num('percent');
+    const message = String(raw.message || '')
+      .trim()
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .slice(0, 160);
+    return {
+      phase,
+      percent: pct !== null ? Math.max(0, Math.min(100, pct)) : null,
+      bytesDone: num('bytesDone'),
+      bytesTotal: num('bytesTotal'),
+      etaSec: num('etaSec'),
+      message,
+      updatedAt: num('updatedAt'),
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   let datadir;
@@ -326,6 +369,7 @@ async function main() {
   const confPath = args.conf || path.join(datadir, 'blockchaincoinx.conf');
   const cfg = readConf(confPath);
   const labelsPath = path.join(datadir, 'phoenix-labels.json');
+  const bootstrapStatusPath = path.join(datadir, 'phoenix-bootstrap-status.json');
   const labelsCache = loadLabels(labelsPath);
 
   const rpcUser = process.env.XCCX_RPC_USER || cfg.rpcuser || '';
@@ -597,8 +641,41 @@ async function main() {
         datadir,
         portable: args.portable,
         embedded: false,
+        requiresEncryption: true,
+        bootstrapStatus: loadBootstrapStatus(bootstrapStatusPath),
         labels: { ...labelsCache },
       });
+      return;
+    }
+
+    if (urlPath === '/api/wallet/encrypt') {
+      if (body.confirm !== true) {
+        sendJson(res, 400, { error: 'Explicit confirmation is required to encrypt wallet.dat.' });
+        return;
+      }
+      const passphrase = body.passphrase;
+      if (typeof passphrase !== 'string') {
+        sendJson(res, 400, { error: 'Passphrase must be a string.' });
+        return;
+      }
+      if (passphrase.length < 8 || passphrase.length > 256) {
+        sendJson(res, 400, { error: 'Passphrase must be between 8 and 256 characters.' });
+        return;
+      }
+      if (/[\x00-\x1f\x7f]/.test(passphrase)) {
+        sendJson(res, 400, { error: 'Passphrase contains unsupported control characters.' });
+        return;
+      }
+      try {
+        const resRpc = await rpcCall(rpcPort, authHeader, 'encryptwallet', [passphrase]);
+        const message =
+          typeof resRpc === 'string' && resRpc.trim()
+            ? resRpc
+            : 'Wallet encrypted. Daemon is flushing and stopping safely — reopen PhoeniX to unlock.';
+        sendJson(res, 200, { ok: true, restarting: true, message });
+      } catch (err) {
+        sendJson(res, 502, { error: err.message });
+      }
       return;
     }
 

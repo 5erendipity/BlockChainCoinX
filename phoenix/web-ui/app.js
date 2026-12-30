@@ -29,11 +29,17 @@
       datadir: '',
       portable: false,
       embedded: false,
+      requiresEncryption: true,
+      bootstrapStatus: null,
     },
     labels: {},
     internalAddrs: new Set(),
     info: null,
     staking: null,
+    lastBlockTime: null,
+    syncSamples: [],
+    encryptionPromptDismissed: false,
+    walletEncryptedPendingRestart: false,
     transactions: [],
     receivedAddresses: [],
     utxos: [],
@@ -55,6 +61,13 @@
     editingLabelAddr: null,
     pendingSend: null,
     pollTimer: null,
+    previewScenario: 'syncing',
+    previewTimer: null,
+    previewTick: 0,
+    previewLiveTip: 1997439,
+    previewLivePosDiff: null,
+    previewLivePowDiff: null,
+    previewSubver: '/BlockChainCoinX:2.0.5/',
   };
 
   const $ = (id) => document.getElementById(id);
@@ -89,6 +102,50 @@
     if (sec < 3600) return `${Math.round(sec / 60)}m`;
     if (sec < 86400) return `${(sec / 3600).toFixed(1)}h`;
     return `${(sec / 86400).toFixed(1)}d`;
+  }
+
+  function fmtEta(sec) {
+    if (typeof sec !== 'number' || !Number.isFinite(sec) || sec < 0) return 'Estimating…';
+    const rounded = Math.max(1, Math.round(sec));
+    if (rounded < 60) return `~${rounded}s`;
+    const mins = Math.floor(rounded / 60);
+    const remSec = rounded % 60;
+    if (mins < 60) return remSec > 0 ? `~${mins}m ${remSec}s` : `~${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remMin = mins % 60;
+    if (hrs < 48) return remMin > 0 ? `~${hrs}h ${remMin}m` : `~${hrs}h`;
+    return `~${(hrs / 24).toFixed(1)}d`;
+  }
+
+  function fmtBytes(bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function evaluatePassphraseStrength(pass) {
+    const val = String(pass || '');
+    if (!val.length) return { score: 0, label: 'Enter at least 8 characters', cls: '' };
+    if (val.length < 8) return { score: 1, label: 'Too short (min 8 characters)', cls: 'is-weak' };
+    let classes = 0;
+    if (/[a-z]/.test(val)) classes++;
+    if (/[A-Z]/.test(val)) classes++;
+    if (/[0-9]/.test(val)) classes++;
+    if (/[^A-Za-z0-9]/.test(val)) classes++;
+
+    let score = 1;
+    if (val.length >= 16 && classes >= 3) score = 4;
+    else if (val.length >= 12 && classes >= 3) score = 3;
+    else if (val.length >= 10 && classes >= 2) score = 2;
+    else if (val.length >= 14) score = 3;
+    else if (classes >= 2) score = 2;
+
+    if (score === 1) return { score: 1, label: 'Weak — add length or symbols', cls: 'is-weak' };
+    if (score === 2) return { score: 2, label: 'Fair — longer passphrase advised', cls: 'is-fair' };
+    if (score === 3) return { score: 3, label: 'Good passphrase strength', cls: 'is-good' };
+    return { score: 4, label: 'Strong passphrase', cls: 'is-strong' };
   }
 
   function fmtTimestamp(unixSec) {
@@ -319,48 +376,493 @@
     if (m) m.hidden = true;
   }
 
+  /* ---- Sync Progress & Catch-Up ETA ---- */
+  function recordSyncSample(blocks) {
+    if (typeof blocks !== 'number' || !Number.isFinite(blocks) || blocks < 0) return;
+    const now = Date.now();
+    const samples = state.syncSamples;
+    if (samples.length && blocks < samples[samples.length - 1].blocks) {
+      samples.length = 0;
+    }
+    samples.push({ ts: now, blocks });
+    while (samples.length > 14 || (samples.length > 2 && now - samples[0].ts > 120000)) {
+      samples.shift();
+    }
+  }
+
+  function computeSyncStatus() {
+    const boot = state.meta && state.meta.bootstrapStatus;
+    if (
+      boot &&
+      (boot.phase === 'downloading' ||
+        boot.phase === 'verifying' ||
+        boot.phase === 'extracting' ||
+        boot.phase === 'p2p_fallback')
+    ) {
+      const stageMap = {
+        downloading: 'Downloading WebWaL Chain Bootstrap',
+        verifying: 'Verifying Bootstrap SHA-256 Checksum',
+        extracting: 'Extracting Chaindata to Portable USB',
+        p2p_fallback: 'P2P Fallback Sync (Bootstrap Unavailable)',
+      };
+      const sourceMap = {
+        downloading: 'WebWaL HTTPS Bootstrap',
+        verifying: 'Integrity Check',
+        extracting: 'Safe Extraction (wallet.dat Untouched)',
+        p2p_fallback: 'Direct P2P Sync',
+      };
+      const pct = typeof boot.percent === 'number' ? Math.max(0, Math.min(100, boot.percent)) : null;
+      let detail = boot.message || '';
+      if (!detail && boot.bytesDone !== null && boot.bytesTotal) {
+        detail = `${fmtBytes(boot.bytesDone)} / ${fmtBytes(boot.bytesTotal)}`;
+      } else if (!detail) {
+        detail = 'Preparing local chaindata…';
+      }
+      return {
+        active: true,
+        indeterminate: pct === null,
+        caution: boot.phase === 'p2p_fallback',
+        stageTitle: stageMap[boot.phase] || 'Bootstrapping Chain',
+        sourceLabel: sourceMap[boot.phase] || 'Bootstrap',
+        detail,
+        percent: pct,
+        etaText: boot.etaSec !== null ? `ETA ${fmtEta(boot.etaSec)}` : 'Estimating ETA…',
+        rateText:
+          boot.bytesDone !== null && boot.bytesTotal
+            ? `${fmtBytes(boot.bytesDone)} / ${fmtBytes(boot.bytesTotal)}`
+            : boot.phase === 'verifying'
+              ? 'Verifying archive integrity'
+              : 'USB portable datadir',
+        sidebarText: pct !== null ? `${pct.toFixed(0)}%` : 'Bootstrapping',
+      };
+    }
+
+    if (!state.connected || !state.info) {
+      return { active: false, sidebarText: '—' };
+    }
+
+    const localBlocks = Math.max(0, Number(state.info.blocks || 0));
+    let maxPeerHeight = 0;
+    state.peers.forEach((p) => {
+      const h = Number((p && (p.synced_blocks || p.startingheight)) || 0);
+      if (Number.isFinite(h) && h > maxPeerHeight) maxPeerHeight = h;
+    });
+
+    const nowSec = Date.now() / 1000;
+    const lagSec =
+      typeof state.lastBlockTime === 'number' && state.lastBlockTime > 0
+        ? Math.max(0, nowSec - state.lastBlockTime)
+        : 0;
+    // BlockChainCoinX targets ~64s block spacing
+    const estTipFromTime = lagSec > 180 ? localBlocks + Math.floor(lagSec / 64) : localBlocks;
+    const targetHeight = Math.max(localBlocks, maxPeerHeight, estTipFromTime);
+    const remaining = Math.max(0, targetHeight - localBlocks);
+
+    const isSyncing = remaining > 2 || (state.lastBlockTime && lagSec > 900) || (localBlocks === 0 && state.connected);
+    if (!isSyncing) {
+      return {
+        active: false,
+        synced: true,
+        percent: 100,
+        sidebarText: 'Synced',
+      };
+    }
+
+    const pct = targetHeight > 0 ? Math.max(0, Math.min(99.99, (localBlocks / targetHeight) * 100)) : 0;
+
+    let blocksPerSec = 0;
+    if (state.syncSamples.length >= 2) {
+      const oldest = state.syncSamples[0];
+      const newest = state.syncSamples[state.syncSamples.length - 1];
+      const dtSec = (newest.ts - oldest.ts) / 1000;
+      const dBlocks = newest.blocks - oldest.blocks;
+      if (dtSec >= 1 && dBlocks > 0) {
+        blocksPerSec = dBlocks / dtSec;
+      }
+    }
+
+    let etaText = 'Estimating ETA…';
+    if (blocksPerSec >= 0.05 && remaining > 0) {
+      etaText = `ETA ${fmtEta(remaining / blocksPerSec)}`;
+    } else if (state.peers.length === 0) {
+      etaText = 'Waiting for peers…';
+    }
+
+    const rateParts = [];
+    if (blocksPerSec >= 0.05) {
+      rateParts.push(`${blocksPerSec.toFixed(1)} blk/s`);
+    }
+    if (lagSec > 120) {
+      rateParts.push(`Tip behind by ${fmtDuration(lagSec)}`);
+    }
+
+    return {
+      active: true,
+      indeterminate: targetHeight === 0,
+      caution: state.peers.length === 0,
+      stageTitle: state.peers.length === 0 ? 'Connecting to XCCX Peers' : 'Catching Up to Network Tip',
+      sourceLabel: state.peers.length > 0 ? `${state.peers.length} Peers Active` : 'Awaiting Peers',
+      detail:
+        targetHeight > 0
+          ? `Block ${fmtInt(localBlocks)} / ${fmtInt(targetHeight)} · ${fmtInt(remaining)} blocks remaining`
+          : 'Waiting for first block headers from network…',
+      percent: pct,
+      etaText,
+      rateText: rateParts.length ? rateParts.join(' · ') : 'Measuring sync rate…',
+      sidebarText: `${pct.toFixed(1)}%${blocksPerSec >= 0.05 && remaining > 0 ? ` · ${fmtEta(remaining / blocksPerSec)}` : ''}`,
+    };
+  }
+
+  function renderSyncBanner() {
+    const sync = computeSyncStatus();
+    const card = $('sync-banner');
+    const sidebarSync = $('sidebar-sync');
+
+    if (sidebarSync) {
+      sidebarSync.textContent = sync.sidebarText || '—';
+      sidebarSync.className = `meta-value mono tabular ${sync.synced ? 'status-ok' : sync.active ? 'status-warn' : ''}`;
+    }
+
+    if (!card) return;
+    if (!sync.active) {
+      card.hidden = true;
+      return;
+    }
+
+    card.hidden = false;
+    card.classList.toggle('is-caution', Boolean(sync.caution));
+    $('sync-stage-title').textContent = sync.stageTitle;
+    $('sync-source-meta').textContent = sync.sourceLabel;
+    $('sync-stage-detail').textContent = sync.detail;
+    $('sync-pct').textContent = sync.percent !== null ? `${sync.percent.toFixed(2)}%` : 'Working…';
+    $('sync-eta').textContent = sync.etaText;
+    $('sync-rate-text').textContent = sync.rateText;
+
+    const track = $('sync-progress-bar');
+    const fill = $('sync-progress-fill');
+    if (sync.indeterminate || sync.percent === null) {
+      track.classList.add('is-indeterminate');
+      track.removeAttribute('aria-valuenow');
+      fill.style.width = '';
+    } else {
+      track.classList.remove('is-indeterminate');
+      const clamped = Math.max(0, Math.min(100, sync.percent));
+      track.setAttribute('aria-valuenow', clamped.toFixed(2));
+      fill.style.width = `${clamped.toFixed(2)}%`;
+    }
+  }
+
+  /* ---- First-Run Wallet Encryption & Staking Unlock ---- */
+  function clearEncryptInputs() {
+    const p1 = $('encrypt-passphrase');
+    const p2 = $('encrypt-passphrase-confirm');
+    const ack = $('encrypt-ack');
+    if (p1) {
+      p1.value = '';
+      p1.type = 'password';
+    }
+    if (p2) {
+      p2.value = '';
+      p2.type = 'password';
+    }
+    if (ack) ack.checked = false;
+    const visBtn = $('btn-toggle-encrypt-vis');
+    if (visBtn) visBtn.textContent = 'Show';
+    updateEncryptFormState();
+  }
+
+  function updateEncryptFormState() {
+    const p1 = $('encrypt-passphrase') ? $('encrypt-passphrase').value : '';
+    const p2 = $('encrypt-passphrase-confirm') ? $('encrypt-passphrase-confirm').value : '';
+    const ack = $('encrypt-ack') ? $('encrypt-ack').checked : false;
+
+    const strength = evaluatePassphraseStrength(p1);
+    const bars = document.querySelectorAll('#encrypt-strength-bars .strength-seg');
+    bars.forEach((seg, idx) => {
+      seg.className = 'strength-seg';
+      if (idx < strength.score && strength.cls) {
+        seg.classList.add(strength.cls);
+      }
+    });
+    const strengthLabel = $('encrypt-strength-label');
+    if (strengthLabel) {
+      strengthLabel.textContent = strength.label;
+      strengthLabel.className = `strength-label ${
+        strength.score >= 3 ? 'status-ok' : strength.score === 2 ? 'status-caution' : strength.score === 1 ? 'status-err' : ''
+      }`;
+    }
+
+    const matchHint = $('encrypt-match-hint');
+    const matches = p1.length >= 8 && p1 === p2;
+    if (matchHint) {
+      if (!p2.length) {
+        matchHint.textContent = 'Passphrases must match exactly.';
+        matchHint.className = 'field-hint';
+      } else if (p1 === p2 && p1.length >= 8) {
+        matchHint.textContent = 'Passphrases match.';
+        matchHint.className = 'field-hint status-ok';
+      } else if (p1 === p2) {
+        matchHint.textContent = 'Passphrases match, but must be at least 8 characters.';
+        matchHint.className = 'field-hint status-caution';
+      } else {
+        matchHint.textContent = 'Passphrases do not match.';
+        matchHint.className = 'field-hint status-err';
+      }
+    }
+
+    const submitBtn = $('btn-encrypt-submit');
+    if (submitBtn) {
+      submitBtn.disabled = !(matches && ack && p1.length <= 256);
+    }
+  }
+
+  function openEncryptModal() {
+    clearEncryptInputs();
+    $('encrypt-form-step').hidden = false;
+    $('encrypt-success-step').hidden = true;
+    openModal('modal-encrypt-wallet');
+    window.setTimeout(() => {
+      const inp = $('encrypt-passphrase');
+      if (inp) inp.focus();
+    }, 30);
+  }
+
+  function closeEncryptModal(markDismissed) {
+    clearEncryptInputs();
+    closeModal('modal-encrypt-wallet');
+    if (markDismissed) {
+      state.encryptionPromptDismissed = true;
+    }
+  }
+
+  function openStakingUnlockModal() {
+    if ($('unlock-passphrase')) $('unlock-passphrase').value = '';
+    if ($('unlock-staking-only')) $('unlock-staking-only').checked = true;
+    if ($('unlock-timeout')) $('unlock-timeout').value = '31536000';
+    openModal('modal-unlock');
+    window.setTimeout(() => {
+      const inp = $('unlock-passphrase');
+      if (inp) inp.focus();
+    }, 30);
+  }
+
+  /* ---- Interactive Preview Mode Simulator (?preview=1) ---- */
+  function stopPreviewTimer() {
+    if (state.previewTimer) {
+      window.clearInterval(state.previewTimer);
+      state.previewTimer = null;
+    }
+  }
+
+  function buildPreviewState(scenario) {
+    const tip = state.previewLiveTip || 1997439;
+    const posDiff = typeof state.previewLivePosDiff === 'number' ? state.previewLivePosDiff : 2.509288;
+    const powDiff = typeof state.previewLivePowDiff === 'number' ? state.previewLivePowDiff : 18.578272;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    state.connected = true;
+    state.meta = {
+      datadir: 'E:\\PhoeniX\\data (Encrypted USB Preview)',
+      portable: true,
+      embedded: false,
+      requiresEncryption: true,
+      bootstrapStatus: null,
+    };
+    state.labels = {
+      BPhxVaultMain11111111111111111111111: 'Cold Storage Vault',
+      BWebWaLSeedNode222222222222222222222: 'WebWaL Seed Node',
+    };
+    state.receivedAddresses = [
+      { address: 'BPhxVaultMain11111111111111111111111', account: 'Cold Storage Vault', amount: 25000.0 },
+    ];
+    state.utxos = [
+      { address: 'BPhxVaultMain11111111111111111111111', txid: 'a4f1e29d0b1c8844aa2299cc77110055aa44332211ffeeddccbbaa9988776655', vout: 0, confirmations: 4820, amount: 12500.0 },
+      { address: 'BPhxVaultMain11111111111111111111111', txid: 'b8c2d41e9a3f7712bb3388dd66221144bb55443322eeddccbbaa998877665544', vout: 1, confirmations: 4105, amount: 12500.0 },
+    ];
+    state.transactions = [
+      { category: 'generate', address: 'BPhxVaultMain11111111111111111111111', txid: 'c1d2e3f400112233445566778899aabbccddeeff00112233445566778899aabb', time: nowSec - 7200, confirmations: 112, amount: 12.5, generated: true },
+      { category: 'receive', address: 'BPhxVaultMain11111111111111111111111', txid: 'a4f1e29d0b1c8844aa2299cc77110055aa44332211ffeeddccbbaa9988776655', time: nowSec - 86400 * 3, confirmations: 4820, amount: 12500.0 },
+    ];
+    state.peers = [
+      { addr: '149.28.44.101:33110', subver: state.previewSubver, startingheight: tip, inbound: false },
+      { addr: '45.77.118.22:33110', subver: state.previewSubver, startingheight: tip, inbound: false },
+      { addr: '108.61.201.84:33110', subver: state.previewSubver, startingheight: tip - 1, inbound: false },
+    ];
+    rebuildInternalAddressSet([]);
+
+    const baseInfo = {
+      version: state.previewSubver.replace(/\//g, '') || 'v2.0.5-green',
+      protocolversion: 60015,
+      walletversion: 60000,
+      balance: 25012.5,
+      stake: 0,
+      newmint: 0,
+      blocks: tip,
+      timeoffset: 0,
+      moneysupply: 18425190.42,
+      connections: 3,
+      paytxfee: 0.0001,
+      difficulty: {
+        'proof-of-work': powDiff,
+        'proof-of-stake': posDiff,
+      },
+      unlocked_until: 0,
+    };
+
+    state.staking = {
+      enabled: true,
+      staking: false,
+      weight: 250000000,
+      netstakeweight: 4120000000,
+      expectedtime: 14400,
+      'search-interval': 1,
+    };
+
+    if (scenario === 'syncing') {
+      const startBehind = 2840;
+      const gained = Math.min(startBehind, state.previewTick * 18);
+      const curHeight = tip - startBehind + gained;
+      baseInfo.blocks = curHeight;
+      state.lastBlockTime = nowSec - (tip - curHeight) * 64;
+      recordSyncSample(curHeight);
+    } else if (scenario === 'bootstrap') {
+      const tickMod = state.previewTick % 45;
+      let boot;
+      if (tickMod < 24) {
+        const pct = Math.min(99, 34 + tickMod * 2.7);
+        const total = 1580 * 1024 * 1024;
+        const done = (pct / 100) * total;
+        boot = {
+          phase: 'downloading',
+          percent: pct,
+          bytesDone: done,
+          bytesTotal: total,
+          etaSec: Math.max(5, Math.round((100 - pct) * 1.4)),
+          message: `Downloading snapshot from WebWaL (${fmtBytes(done)} / ${fmtBytes(total)})`,
+        };
+      } else if (tickMod < 31) {
+        boot = {
+          phase: 'verifying',
+          percent: null,
+          bytesDone: null,
+          bytesTotal: null,
+          etaSec: 12,
+          message: 'Validating SHA-256 checksum against signed WebWaL manifest…',
+        };
+      } else {
+        const pct = Math.min(99, (tickMod - 31) * 7.2 + 8);
+        boot = {
+          phase: 'extracting',
+          percent: pct,
+          bytesDone: null,
+          bytesTotal: null,
+          etaSec: Math.max(4, Math.round((100 - pct) * 0.4)),
+          message: 'Extracting blk0001.dat & txleveldb into ./data (existing wallet.dat untouched)',
+        };
+      }
+      state.meta.bootstrapStatus = boot;
+      baseInfo.blocks = Math.max(0, tip - 18500);
+      state.lastBlockTime = nowSec - 18500 * 64;
+    } else if (scenario === 'unencrypted') {
+      delete baseInfo.unlocked_until;
+      baseInfo.balance = 0;
+      state.utxos = [];
+      state.transactions = [];
+      state.lastBlockTime = nowSec - 32;
+    } else {
+      // synced (encrypted & locked)
+      state.lastBlockTime = nowSec - 32;
+    }
+
+    state.info = baseInfo;
+  }
+
+  function applyPreviewScenario(scenario, openEncryptNow) {
+    state.previewScenario = scenario;
+    state.previewTick = 0;
+    state.syncSamples = [];
+    state.walletEncryptedPendingRestart = false;
+    state.encryptionPromptDismissed = !openEncryptNow;
+
+    document.querySelectorAll('#preview-scenario-group .seg-btn').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.previewScenario === scenario);
+    });
+
+    stopPreviewTimer();
+    buildPreviewState(scenario);
+    renderAll();
+
+    if (scenario === 'syncing' || scenario === 'bootstrap') {
+      if (scenario === 'syncing') {
+        // Seed an initial point slightly earlier so ETA shows immediately
+        const cur = state.info ? state.info.blocks : 0;
+        state.syncSamples = [
+          { ts: Date.now() - 4000, blocks: Math.max(0, cur - 68) },
+          { ts: Date.now(), blocks: cur },
+        ];
+        renderSyncBanner();
+      }
+      state.previewTimer = window.setInterval(() => {
+        state.previewTick += 1;
+        buildPreviewState(state.previewScenario);
+        renderAll();
+      }, 1500);
+    }
+
+    if (scenario === 'unencrypted' && openEncryptNow) {
+      openEncryptModal();
+    } else {
+      closeModal('modal-encrypt-wallet');
+    }
+  }
+
   /* ---- Data Refresh ---- */
   async function refreshPreviewMainnet() {
-    $('connection-banner').hidden = false;
-    $('connection-banner-title').textContent = 'Static UI Preview (No Local Daemon Attached)';
-    $('connection-banner-text').textContent =
-      'Showing live public mainnet telemetry from the workspace monitor. Run blockchaincoinx.exe (or phoenix_bridge.py) locally on 127.0.0.1 for live wallet balances, labels, sending, staking, and ShadowSend.';
-    $('sidebar-conn-state').textContent = 'Preview';
+    const simBar = $('preview-sim-bar');
+    if (simBar) simBar.hidden = false;
+    $('connection-banner').hidden = true;
     $('nd-origin').textContent = window.location.origin;
-    $('nd-datadir').textContent = 'Preview mode (no local datadir)';
-    $('nd-session-mode').textContent = 'Workspace Static Preview (Read-Only)';
     const shutBtn = $('btn-safe-shutdown');
     if (shutBtn) shutBtn.hidden = true;
 
     try {
       const res = await fetch('/api/monitor/snapshot');
-      if (!res.ok) return;
-      const snap = await res.json();
-      const webwal = snap && snap.servers ? snap.servers.webwal : null;
-      const height = webwal && webwal.p2p ? webwal.p2p.height : snap?.network?.cryptoidHeight;
-      if (typeof height === 'number') {
-        $('sidebar-height').textContent = fmtInt(height);
-        $('ov-blocks').textContent = fmtInt(height);
-        $('ov-version').textContent = (webwal && webwal.p2p && webwal.p2p.subver) || 'Live Mainnet';
-        $('nd-version').textContent = (webwal && webwal.p2p && webwal.p2p.subver) || '—';
-      }
-      if (snap?.network?.cryptoidDifficulty) {
-        $('ov-pos-diff').textContent = Number(snap.network.cryptoidDifficulty).toFixed(6);
+      if (res.ok) {
+        const snap = await res.json();
+        const webwal = snap && snap.servers ? snap.servers.webwal : null;
+        const height =
+          (webwal && webwal.p2p && typeof webwal.p2p.startHeight === 'number' && webwal.p2p.startHeight) ||
+          (snap && snap.network && typeof snap.network.blockCount === 'number' && snap.network.blockCount) ||
+          null;
+        if (typeof height === 'number' && height > 0) {
+          state.previewLiveTip = height;
+        }
+        if (webwal && webwal.p2p && webwal.p2p.subver) {
+          state.previewSubver = webwal.p2p.subver;
+        }
+        if (snap && snap.network && typeof snap.network.posDifficulty === 'number') {
+          state.previewLivePosDiff = snap.network.posDifficulty;
+        }
+        if (snap && snap.network && typeof snap.network.powDifficulty === 'number') {
+          state.previewLivePowDiff = snap.network.powDifficulty;
+        }
       }
     } catch {
-      // ignore if preview endpoint unavailable
+      // Fall back to default mainnet snapshot figures
     }
+
+    applyPreviewScenario(state.previewScenario || 'syncing', false);
   }
 
   async function refreshAll() {
-    if (state.shuttingDown) return;
+    if (state.shuttingDown || state.walletEncryptedPendingRestart) return;
     if (state.previewMode) {
       await refreshPreviewMainnet();
       return;
     }
 
     try {
-      const [info, staking, txs, recvs, utxos, peers, groupings, metaResp] = await Promise.all([
+      const [info, staking, txs, recvs, utxos, peers, groupings, metaResp, bestHash] = await Promise.all([
         rpc('getinfo'),
         rpc('getstakinginfo').catch(() => null),
         rpc('listtransactions', ['', 200]).catch(() => []),
@@ -369,21 +871,37 @@
         rpc('getpeerinfo').catch(() => []),
         rpc('listaddressgroupings').catch(() => []),
         apiPost('/api/meta', {}).catch(() => null),
+        rpc('getbestblockhash').catch(() => null),
       ]);
+
+      let lastBlockTime = state.lastBlockTime;
+      if (typeof bestHash === 'string' && bestHash.length >= 32) {
+        const tipBlock = await rpc('getblock', [bestHash]).catch(() => null);
+        if (tipBlock && typeof tipBlock.time === 'number') {
+          lastBlockTime = tipBlock.time;
+        }
+      }
 
       state.connected = true;
       state.info = info || {};
       state.staking = staking || null;
+      state.lastBlockTime = lastBlockTime;
       state.transactions = Array.isArray(txs) ? txs.slice().reverse() : [];
       state.receivedAddresses = Array.isArray(recvs) ? recvs : [];
       state.utxos = Array.isArray(utxos) ? utxos : [];
       state.peers = Array.isArray(peers) ? peers : [];
+
+      if (typeof state.info.blocks === 'number') {
+        recordSyncSample(state.info.blocks);
+      }
 
       if (metaResp && typeof metaResp === 'object') {
         state.meta = {
           datadir: typeof metaResp.datadir === 'string' ? metaResp.datadir : '',
           portable: Boolean(metaResp.portable),
           embedded: Boolean(metaResp.embedded),
+          requiresEncryption: metaResp.requiresEncryption !== false,
+          bootstrapStatus: metaResp.bootstrapStatus || null,
         };
         if (metaResp.labels && typeof metaResp.labels === 'object') {
           state.labels = metaResp.labels;
@@ -399,9 +917,10 @@
         refreshSmsg();
       }
     } catch (err) {
-      if (state.shuttingDown) return;
+      if (state.shuttingDown || state.walletEncryptedPendingRestart) return;
       state.connected = false;
       $('sidebar-conn-state').textContent = 'Offline';
+      renderSyncBanner();
       $('connection-banner').hidden = false;
       $('connection-banner-title').textContent = 'Unable to reach local XCCX node';
       $('connection-banner-text').textContent =
@@ -412,7 +931,7 @@
   }
 
   async function refreshSmsg() {
-    if (!state.connected || state.shuttingDown) return;
+    if (!state.connected || state.shuttingDown || state.previewMode) return;
     try {
       const data = await apiPost('/api/smsg/state', {});
       state.smsg = {
@@ -442,9 +961,15 @@
     const immature = Number(info.newmint || 0);
     const total = avail + stakingAmt + immature;
 
-    $('sidebar-conn-state').textContent = state.meta.portable ? 'Portable USB' : 'Connected';
+    $('sidebar-conn-state').textContent = state.previewMode
+      ? 'Preview USB'
+      : state.meta.portable
+        ? 'Portable USB'
+        : 'Connected';
     $('sidebar-height').textContent = fmtInt(info.blocks);
     $('sidebar-peers').textContent = fmtInt(info.connections);
+
+    renderSyncBanner();
 
     $('ov-total-balance').textContent = `${fmtAmount(total, 4)} XCCX`;
     const meta = $('ov-balance-meta');
@@ -477,15 +1002,49 @@
     const hasLockField = Object.prototype.hasOwnProperty.call(info, 'unlocked_until');
     const unlockedUntil = Number(info.unlocked_until || 0);
     const isLocked = hasLockField && unlockedUntil === 0;
+    const isUnencrypted = state.connected && !hasLockField && !state.walletEncryptedPendingRestart;
+
     const lockBtn = $('btn-wallet-lock');
+    const encryptBtn = $('btn-wallet-encrypt');
+    const unencBanner = $('unencrypted-banner');
+    const ovStakeBtn = $('ov-btn-stake-unlock');
+    const stkStakeBtn = $('stk-btn-stake-unlock');
+
     if (hasLockField) {
       lockBtn.hidden = false;
       lockBtn.textContent = isLocked ? 'Unlock Wallet' : 'Lock Wallet';
       lockBtn.dataset.mode = isLocked ? 'unlock' : 'lock';
+      if (encryptBtn) encryptBtn.hidden = true;
+      if (unencBanner) unencBanner.hidden = true;
+      if (ovStakeBtn) ovStakeBtn.hidden = !isLocked;
+      if (stkStakeBtn) stkStakeBtn.hidden = !isLocked;
       $('ov-lock-state').textContent = isLocked ? 'Wallet encrypted (locked)' : 'Wallet encrypted (unlocked)';
+      $('ov-lock-state').className = 'metric-sub';
+    } else if (isUnencrypted) {
+      lockBtn.hidden = true;
+      if (encryptBtn) encryptBtn.hidden = false;
+      if (unencBanner) unencBanner.hidden = false;
+      if (ovStakeBtn) ovStakeBtn.hidden = true;
+      if (stkStakeBtn) stkStakeBtn.hidden = true;
+      $('ov-lock-state').textContent = 'Unencrypted wallet.dat (Action Required)';
+      $('ov-lock-state').className = 'metric-sub status-caution';
+
+      if (!state.encryptionPromptDismissed && !state.previewMode) {
+        const encModal = $('modal-encrypt-wallet');
+        if (encModal && encModal.hidden) {
+          openEncryptModal();
+        }
+      }
     } else {
       lockBtn.hidden = true;
-      $('ov-lock-state').textContent = 'Unencrypted wallet.dat';
+      if (encryptBtn) encryptBtn.hidden = true;
+      if (unencBanner) unencBanner.hidden = true;
+      if (ovStakeBtn) ovStakeBtn.hidden = true;
+      if (stkStakeBtn) stkStakeBtn.hidden = true;
+      $('ov-lock-state').textContent = state.walletEncryptedPendingRestart
+        ? 'Encrypted — restart PhoeniX'
+        : 'Encryption —';
+      $('ov-lock-state').className = `metric-sub ${state.walletEncryptedPendingRestart ? 'status-ok' : ''}`;
     }
 
     // Send view hints
@@ -967,10 +1526,108 @@
     $('ov-btn-send').addEventListener('click', () => setView('send'));
     $('ov-btn-receive').addEventListener('click', () => setView('receive'));
     $('ov-view-all-tx').addEventListener('click', () => setView('transactions'));
+    $('ov-btn-stake-unlock').addEventListener('click', () => openStakingUnlockModal());
+    $('stk-btn-stake-unlock').addEventListener('click', () => openStakingUnlockModal());
+
+    // Interactive Preview Scenario Switcher (only visible when ?preview=1)
+    document.querySelectorAll('#preview-scenario-group .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!state.previewMode) return;
+        const sc = btn.dataset.previewScenario || 'syncing';
+        applyPreviewScenario(sc, sc === 'unencrypted');
+      });
+    });
 
     // Modal closers
     document.querySelectorAll('[data-close-modal]').forEach((btn) => {
-      btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
+      btn.addEventListener('click', () => {
+        if (btn.dataset.closeModal === 'modal-unlock' && $('unlock-passphrase')) {
+          $('unlock-passphrase').value = '';
+        }
+        closeModal(btn.dataset.closeModal);
+      });
+    });
+
+    // First-Run Wallet Encryption Flow
+    $('btn-wallet-encrypt').addEventListener('click', () => openEncryptModal());
+    $('btn-open-encrypt-banner').addEventListener('click', () => openEncryptModal());
+    $('btn-encrypt-later').addEventListener('click', () => closeEncryptModal(true));
+    $('btn-encrypt-close-x').addEventListener('click', () => closeEncryptModal(true));
+    $('btn-encrypt-done').addEventListener('click', () => closeEncryptModal(true));
+
+    $('btn-toggle-encrypt-vis').addEventListener('click', () => {
+      const p1 = $('encrypt-passphrase');
+      const p2 = $('encrypt-passphrase-confirm');
+      const show = p1.type === 'password';
+      p1.type = show ? 'text' : 'password';
+      p2.type = show ? 'text' : 'password';
+      $('btn-toggle-encrypt-vis').textContent = show ? 'Hide' : 'Show';
+    });
+
+    $('encrypt-passphrase').addEventListener('input', updateEncryptFormState);
+    $('encrypt-passphrase-confirm').addEventListener('input', updateEncryptFormState);
+    $('encrypt-ack').addEventListener('change', updateEncryptFormState);
+
+    $('form-encrypt-wallet').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const pass1 = $('encrypt-passphrase').value;
+      const pass2 = $('encrypt-passphrase-confirm').value;
+      const ack = $('encrypt-ack').checked;
+      if (pass1.length < 8 || pass1.length > 256) {
+        showToast('Passphrase must be between 8 and 256 characters.', 'err');
+        return;
+      }
+      if (pass1 !== pass2) {
+        showToast('Passphrases do not match.', 'err');
+        return;
+      }
+      if (!ack) {
+        showToast('Confirm the passphrase backup acknowledgment to continue.', 'err');
+        return;
+      }
+
+      const submitBtn = $('btn-encrypt-submit');
+      submitBtn.disabled = true;
+      submitBtn.textContent = 'Encrypting wallet.dat…';
+
+      try {
+        let message;
+        if (state.previewMode) {
+          message =
+            'Preview simulated: wallet encrypted; BlockChainCoinX server stopping safely. Re-open PhoeniX to unlock your newly encrypted wallet.';
+        } else {
+          const res = await apiPost('/api/wallet/encrypt', {
+            passphrase: pass1,
+            confirm: true,
+          });
+          message =
+            (res && res.message) ||
+            'Wallet encrypted. Daemon is flushing wallet.dat and stopping safely — reopen PhoeniX to unlock.';
+        }
+
+        clearEncryptInputs();
+        state.walletEncryptedPendingRestart = true;
+        if (state.pollTimer) {
+          window.clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
+        if (state.info) {
+          state.info.unlocked_until = 0;
+        }
+
+        $('encrypt-form-step').hidden = true;
+        $('encrypt-success-step').hidden = false;
+        $('encrypt-success-msg').textContent = message;
+        $('sidebar-conn-state').textContent = 'Encrypted';
+        renderAll();
+        showToast('wallet.dat encrypted — daemon stopping cleanly.', 'ok');
+      } catch (err) {
+        clearEncryptInputs();
+        showToast(err instanceof Error ? err.message : 'Wallet encryption failed.', 'err');
+      } finally {
+        submitBtn.textContent = 'Encrypt wallet.dat & Stop Daemon';
+        updateEncryptFormState();
+      }
     });
 
     // Safe USB Shutdown
@@ -1009,9 +1666,15 @@
       if (!addr) return;
       const label = $('label-modal-input').value.trim();
       try {
-        const res = await apiPost('/api/labels', { address: addr, label });
-        if (res && res.labels && typeof res.labels === 'object') {
-          state.labels = res.labels;
+        if (!state.previewMode) {
+          const res = await apiPost('/api/labels', { address: addr, label });
+          if (res && res.labels && typeof res.labels === 'object') {
+            state.labels = res.labels;
+          } else if (label) {
+            state.labels[addr] = label;
+          } else {
+            delete state.labels[addr];
+          }
         } else if (label) {
           state.labels[addr] = label;
         } else {
@@ -1045,6 +1708,13 @@
         openModal('modal-unlock');
       } else {
         try {
+          if (state.previewMode) {
+            if (state.info) state.info.unlocked_until = 0;
+            if (state.staking) state.staking.staking = false;
+            showToast('Preview: wallet locked.', 'ok');
+            renderAll();
+            return;
+          }
           await rpc('walletlock');
           showToast('Wallet locked.', 'ok');
           refreshAll();
@@ -1061,6 +1731,17 @@
       const stakingOnly = $('unlock-staking-only').checked;
       $('unlock-passphrase').value = '';
       try {
+        if (state.previewMode) {
+          if (state.info) state.info.unlocked_until = Math.floor(Date.now() / 1000) + timeout;
+          if (state.staking) state.staking.staking = true;
+          closeModal('modal-unlock');
+          showToast(
+            stakingOnly ? 'Preview: wallet unlocked for staking only.' : 'Preview: wallet unlocked.',
+            'ok'
+          );
+          renderAll();
+          return;
+        }
         await rpc('walletpassphrase', [passphrase, timeout, stakingOnly]);
         closeModal('modal-unlock');
         showToast(stakingOnly ? 'Wallet unlocked for staking.' : 'Wallet unlocked.', 'ok');

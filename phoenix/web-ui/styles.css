@@ -26,6 +26,9 @@
   /* Semantic States (always paired with explicit text labels) */
   --ok: #10b981;
   --warn: #5eead4;
+  --caution: #fbbf24;
+  --caution-soft: rgba(245, 158, 11, 0.12);
+  --caution-border: rgba(245, 158, 11, 0.36);
   --err: #ef4444;
 
   --radius-sm: 6px;
@@ -1127,6 +1130,347 @@ code {
   font-weight: 600;
 }
 
+.modal-wide {
+  max-width: 520px;
+}
+
+/* Caution CTA Button */
+.btn-warn {
+  background: var(--caution-soft);
+  color: var(--caution);
+  border-color: var(--caution-border);
+}
+
+.btn-warn:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.2);
+}
+
+/* Interactive Preview Simulator Bar (Preview Mode Only) */
+.preview-sim-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.preview-sim-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.preview-sim-meta strong {
+  color: var(--accent-hover);
+  font-weight: 600;
+}
+
+/* Animated Sync Progress & Catch-Up ETA Card */
+.sync-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-md);
+  padding: 16px 18px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sync-card.is-caution {
+  border-color: var(--caution-border);
+}
+
+.sync-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.sync-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sync-stage-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sync-stage-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.sync-source-meta {
+  font-size: 12px;
+  color: var(--accent-hover);
+}
+
+.sync-stage-detail {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.sync-metrics-right {
+  text-align: right;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.sync-pct {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--accent-hover);
+  line-height: 1.2;
+}
+
+.sync-eta {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.sync-track {
+  position: relative;
+  width: 100%;
+  height: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.sync-fill {
+  position: relative;
+  height: 100%;
+  width: 0%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent-deep) 0%, var(--accent) 60%, var(--ok) 100%);
+  transition: width 550ms cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+}
+
+.sync-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.24) 50%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: sync-shimmer 2.1s ease-in-out infinite;
+}
+
+.sync-track.is-indeterminate .sync-fill {
+  width: 38%;
+  animation: sync-indeterminate 1.6s ease-in-out infinite;
+}
+
+@keyframes sync-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(120%);
+  }
+}
+
+@keyframes sync-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+.sync-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.sync-guard {
+  color: var(--caution);
+  font-weight: 500;
+}
+
+.sync-rate {
+  color: var(--text-muted);
+}
+
+/* Unencrypted Wallet First-Run Security Banner */
+.security-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  margin-bottom: 16px;
+  background: var(--caution-soft);
+  border: 1px solid var(--caution-border);
+  border-radius: var(--radius-md);
+}
+
+.security-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 720px;
+}
+
+.security-banner-body strong {
+  font-size: 13.5px;
+  color: var(--caution);
+}
+
+.security-banner-body p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.security-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* First-Run Wallet Encryption Modal */
+.encrypt-intro {
+  padding: 16px 20px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.encrypt-intro p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.encrypt-rules {
+  margin: 0;
+  padding: 10px 14px 10px 28px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.encrypt-rules strong {
+  color: var(--text-primary);
+}
+
+.strength-meter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.strength-bars {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+  flex: 1;
+}
+
+.strength-seg {
+  height: 5px;
+  border-radius: 3px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  transition: background-color 180ms ease, border-color 180ms ease;
+}
+
+.strength-seg.is-weak {
+  background: var(--err);
+  border-color: var(--err);
+}
+
+.strength-seg.is-fair {
+  background: var(--caution);
+  border-color: var(--caution);
+}
+
+.strength-seg.is-good {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.strength-seg.is-strong {
+  background: var(--ok);
+  border-color: var(--ok);
+}
+
+.strength-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.encrypt-success-box {
+  padding: 14px 16px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.34);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.encrypt-success-box p {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.status-caution {
+  color: var(--caution);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sync-fill,
+  .sync-fill::after,
+  .sync-track.is-indeterminate .sync-fill {
+    animation: none;
+    transition: none;
+  }
+}
+
 .mobile-only {
   display: none;
 }
@@ -1169,5 +1513,8 @@ code {
   }
   .field-grid-2 {
     grid-template-columns: 1fr;
+  }
+  .sync-metrics-right {
+    text-align: left;
   }
 }

@@ -61,6 +61,10 @@
           <span class="meta-value mono tabular" id="sidebar-height">—</span>
         </div>
         <div class="sidebar-meta-row">
+          <span class="meta-label">Sync</span>
+          <span class="meta-value mono tabular" id="sidebar-sync">—</span>
+        </div>
+        <div class="sidebar-meta-row">
           <span class="meta-label">Peers</span>
           <span class="meta-value mono tabular" id="sidebar-peers">—</span>
         </div>
@@ -81,6 +85,9 @@
         </div>
 
         <div class="topbar-actions">
+          <button type="button" class="btn btn-warn" id="btn-wallet-encrypt" hidden>
+            Encrypt Wallet
+          </button>
           <button type="button" class="btn btn-secondary" id="btn-wallet-lock" hidden>
             Lock Wallet
           </button>
@@ -97,6 +104,20 @@
       </header>
 
       <main class="content" id="main-content">
+        <div class="preview-sim-bar" id="preview-sim-bar" hidden>
+          <div class="preview-sim-meta">
+            <strong>Interactive UI Preview</strong>
+            <span aria-hidden="true">·</span>
+            <span>Test PhoeniX states against live mainnet telemetry</span>
+          </div>
+          <div class="segmented" id="preview-scenario-group" role="group" aria-label="Preview scenario">
+            <button type="button" class="seg-btn is-active" data-preview-scenario="syncing">Catch-Up Sync &amp; ETA</button>
+            <button type="button" class="seg-btn" data-preview-scenario="bootstrap">WebWaL Bootstrap</button>
+            <button type="button" class="seg-btn" data-preview-scenario="unencrypted">First-Run Encryption</button>
+            <button type="button" class="seg-btn" data-preview-scenario="synced">Synced (Locked)</button>
+          </div>
+        </div>
+
         <div class="notice-bar" id="connection-banner" hidden>
           <div class="notice-body">
             <strong id="connection-banner-title">Local daemon not connected</strong>
@@ -105,6 +126,41 @@
             </p>
           </div>
           <button type="button" class="btn btn-secondary" id="btn-retry-conn">Retry</button>
+        </div>
+
+        <div class="sync-card" id="sync-banner" hidden>
+          <div class="sync-header">
+            <div class="sync-title-block">
+              <div class="sync-stage-row">
+                <strong class="sync-stage-title" id="sync-stage-title">Catching Up to Network Tip</strong>
+                <span class="sync-source-meta mono tabular" id="sync-source-meta">P2P Chain Sync</span>
+              </div>
+              <div class="sync-stage-detail mono tabular" id="sync-stage-detail">Preparing chain synchronization…</div>
+            </div>
+            <div class="sync-metrics-right">
+              <div class="sync-pct mono tabular" id="sync-pct">0.00%</div>
+              <div class="sync-eta mono tabular" id="sync-eta">Estimating ETA…</div>
+            </div>
+          </div>
+          <div class="sync-track" id="sync-progress-bar" role="progressbar" aria-label="Blockchain synchronization progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="sync-fill" id="sync-progress-fill"></div>
+          </div>
+          <div class="sync-footer">
+            <span class="sync-guard" id="sync-guard-text">Do NOT unplug USB drive while syncing — use Safe Shutdown before ejecting.</span>
+            <span class="sync-rate mono tabular" id="sync-rate-text">—</span>
+          </div>
+        </div>
+
+        <div class="security-banner" id="unencrypted-banner" hidden>
+          <div class="security-banner-body">
+            <strong>Wallet Encryption Required (First-Run Security)</strong>
+            <p>
+              Your <code>wallet.dat</code> is currently unencrypted. Set a strong wallet passphrase before depositing XCCX or enabling staking so keys stay encrypted on disk and in memory.
+            </p>
+          </div>
+          <div class="security-banner-actions">
+            <button type="button" class="btn btn-warn" id="btn-open-encrypt-banner">Encrypt wallet.dat</button>
+          </div>
         </div>
 
         <div class="toast-region" id="toast-region" aria-live="polite"></div>
@@ -124,6 +180,7 @@
               </div>
             </div>
             <div class="balance-actions">
+              <button type="button" class="btn btn-secondary" id="ov-btn-stake-unlock" hidden>Unlock for Staking</button>
               <button type="button" class="btn btn-primary" id="ov-btn-send">Send XCCX</button>
               <button type="button" class="btn btn-secondary" id="ov-btn-receive">Receive</button>
             </div>
@@ -353,7 +410,10 @@
           <div class="panel">
             <div class="panel-header wrap-header">
               <h2>Reserve Balance Control</h2>
-              <span class="meta-text">Applies live in daemon memory via <code>reservebalance</code> (no restart)</span>
+              <div class="inline-form">
+                <button type="button" class="btn btn-secondary btn-sm" id="stk-btn-stake-unlock" hidden>Unlock for Staking Only</button>
+                <span class="meta-text">Applies live in daemon memory via <code>reservebalance</code> (no restart)</span>
+              </div>
             </div>
             <form class="inline-reserve-form" id="form-reserve">
               <label class="checkbox-label">
@@ -531,6 +591,80 @@
           <button type="button" class="btn btn-secondary" data-close-modal="modal-unlock">Cancel</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- MODAL: FIRST-RUN WALLET ENCRYPTION -->
+  <div class="modal-backdrop" id="modal-encrypt-wallet" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="modal-encrypt-title">
+      <div class="modal-header">
+        <h3 id="modal-encrypt-title">Encrypt Portable Wallet (wallet.dat)</h3>
+        <button type="button" class="icon-btn" id="btn-encrypt-close-x" aria-label="Close">×</button>
+      </div>
+
+      <div id="encrypt-form-step">
+        <div class="encrypt-intro">
+          <p>
+            Before depositing XCCX or staking on this portable USB wallet, protect <code>wallet.dat</code> with a dedicated passphrase. This adds wallet-level encryption on top of your encrypted USB drive.
+          </p>
+          <ul class="encrypt-rules">
+            <li><strong>No passphrase recovery:</strong> Write down an offline backup. Lost passphrases permanently lock funds.</li>
+            <li><strong>Safe daemon stop:</strong> After encryption, <code>blockchaincoinxd</code> automatically flushes <code>wallet.dat</code> and exits cleanly. Re-open PhoeniX to unlock.</li>
+          </ul>
+        </div>
+
+        <form class="form-stack" id="form-encrypt-wallet" novalidate>
+          <div class="field">
+            <label for="encrypt-passphrase">New Wallet Passphrase (min. 8 characters)</label>
+            <div class="input-row">
+              <input type="password" id="encrypt-passphrase" class="input" minlength="8" maxlength="256" autocomplete="new-password" placeholder="Use a long, unique passphrase" required />
+              <button type="button" class="btn btn-secondary" id="btn-toggle-encrypt-vis">Show</button>
+            </div>
+            <div class="strength-meter" aria-live="polite">
+              <div class="strength-bars" id="encrypt-strength-bars">
+                <span class="strength-seg"></span>
+                <span class="strength-seg"></span>
+                <span class="strength-seg"></span>
+                <span class="strength-seg"></span>
+              </div>
+              <span class="strength-label" id="encrypt-strength-label">Enter at least 8 characters</span>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="encrypt-passphrase-confirm">Confirm Wallet Passphrase</label>
+            <input type="password" id="encrypt-passphrase-confirm" class="input" minlength="8" maxlength="256" autocomplete="new-password" placeholder="Re-enter passphrase to verify" required />
+            <div class="field-hint" id="encrypt-match-hint">Passphrases must match exactly.</div>
+          </div>
+
+          <label class="checkbox-label">
+            <input type="checkbox" id="encrypt-ack" />
+            <span>I understand that losing this passphrase means permanent loss of access, and that the daemon will safely stop after encryption.</span>
+          </label>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="btn-encrypt-submit" disabled>Encrypt wallet.dat &amp; Stop Daemon</button>
+            <button type="button" class="btn btn-secondary" id="btn-encrypt-later">Remind Me Later</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="prose-stack" id="encrypt-success-step" hidden>
+        <div class="encrypt-success-box">
+          <strong class="status-ok">wallet.dat Encrypted Successfully</strong>
+          <p id="encrypt-success-msg">
+            Daemon is flushing wallet.dat and stopping cleanly. Wait 5–10 seconds, then re-open PhoeniX to unlock your newly encrypted wallet.
+          </p>
+        </div>
+        <div class="kv-list">
+          <div class="kv-row"><span>Step 1</span><span>Wait 5–10 seconds for disk flush</span></div>
+          <div class="kv-row"><span>Step 2</span><span>Re-open PhoeniX from your USB drive</span></div>
+          <div class="kv-row"><span>Step 3</span><span>Use "Unlock for Staking" to stake safely without enabling sends</span></div>
+        </div>
+        <div class="form-actions">
+          <button type="button" class="btn btn-primary" id="btn-encrypt-done">Done</button>
+        </div>
+      </div>
     </div>
   </div>
 

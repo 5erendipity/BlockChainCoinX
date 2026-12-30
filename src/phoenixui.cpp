@@ -225,6 +225,83 @@ static Object LabelsSnapshotObject()
     return obj;
 }
 
+static std::string SanitizeBootstrapMessage(const std::string& raw)
+{
+    std::string trimmed = TrimAscii(raw);
+    std::string clean;
+    clean.reserve(trimmed.size());
+    for (size_t i = 0; i < trimmed.size() && clean.size() < 160; ++i) {
+        unsigned char c = static_cast<unsigned char>(trimmed[i]);
+        if (c >= 32 && c != 127) {
+            clean.push_back(static_cast<char>(c));
+        }
+    }
+    return clean;
+}
+
+static Value LoadBootstrapStatusValue()
+{
+    boost::filesystem::path statusPath = GetDataDir() / "phoenix-bootstrap-status.json";
+    boost::system::error_code ec;
+    if (!boost::filesystem::is_regular_file(statusPath, ec)) {
+        return Value::null;
+    }
+    uintmax_t sz = boost::filesystem::file_size(statusPath, ec);
+    if (ec || sz == 0 || sz > 8192) {
+        return Value::null;
+    }
+
+    std::ifstream ifs(statusPath.string().c_str(), std::ios::in | std::ios::binary);
+    if (!ifs.good()) return Value::null;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+
+    Value rawVal;
+    if (!read_string(oss.str(), rawVal) || rawVal.type() != obj_type) {
+        return Value::null;
+    }
+    const Object& obj = rawVal.get_obj();
+    const Value& phaseVal = find_value(obj, "phase");
+    if (phaseVal.type() != str_type) return Value::null;
+    std::string phase = ToLowerAscii(TrimAscii(phaseVal.get_str()));
+    if (phase != "downloading" && phase != "verifying" && phase != "extracting" &&
+        phase != "p2p_fallback" && phase != "ready" && phase != "error") {
+        return Value::null;
+    }
+
+    Object out;
+    out.push_back(Pair("phase", phase));
+
+    const char* numKeys[] = { "percent", "bytesDone", "bytesTotal", "etaSec", "updatedAt", NULL };
+    for (int i = 0; numKeys[i] != NULL; ++i) {
+        const Value& v = find_value(obj, numKeys[i]);
+        if (v.type() == int_type) {
+            double d = static_cast<double>(v.get_int64());
+            if (d >= 0.0) {
+                if (std::strcmp(numKeys[i], "percent") == 0 && d > 100.0) d = 100.0;
+                out.push_back(Pair(numKeys[i], d));
+            } else {
+                out.push_back(Pair(numKeys[i], Value::null));
+            }
+        } else if (v.type() == real_type) {
+            double d = v.get_real();
+            if (d >= 0.0 && d == d) {
+                if (std::strcmp(numKeys[i], "percent") == 0 && d > 100.0) d = 100.0;
+                out.push_back(Pair(numKeys[i], d));
+            } else {
+                out.push_back(Pair(numKeys[i], Value::null));
+            }
+        } else {
+            out.push_back(Pair(numKeys[i], Value::null));
+        }
+    }
+
+    const Value& msgVal = find_value(obj, "message");
+    std::string msg = (msgVal.type() == str_type) ? SanitizeBootstrapMessage(msgVal.get_str()) : "";
+    out.push_back(Pair("message", msg));
+    return Value(out);
+}
+
 static std::set<std::string> BuildAllowedRpcSet()
 {
     std::set<std::string> allowed;
@@ -233,6 +310,8 @@ static std::set<std::string> BuildAllowedRpcSet()
     allowed.insert("getpeerinfo");
     allowed.insert("getblockcount");
     allowed.insert("getblockhash");
+    allowed.insert("getbestblockhash");
+    allowed.insert("getblock");
     allowed.insert("listtransactions");
     allowed.insert("gettransaction");
     allowed.insert("listreceivedbyaddress");
@@ -836,8 +915,67 @@ static void HandleClientConnection(SOCKET clientSock)
         resp.push_back(Pair("datadir", GetDataDir().string()));
         resp.push_back(Pair("portable", g_fPortableActive));
         resp.push_back(Pair("embedded", true));
+        resp.push_back(Pair("requiresEncryption", true));
+        resp.push_back(Pair("bootstrapStatus", LoadBootstrapStatusValue()));
         resp.push_back(Pair("labels", Value(LabelsSnapshotObject())));
         SendJsonResponse(clientSock, 200, Value(resp));
+        closesocket(clientSock);
+        return;
+    }
+
+    if (req.path == "/api/wallet/encrypt") {
+        const Value& confVal = find_value(bodyObj, "confirm");
+        if (confVal.type() != bool_type || !confVal.get_bool()) {
+            SendJsonError(clientSock, 400, "Explicit confirmation is required to encrypt wallet.dat.");
+            closesocket(clientSock);
+            return;
+        }
+        const Value& passVal = find_value(bodyObj, "passphrase");
+        if (passVal.type() != str_type) {
+            SendJsonError(clientSock, 400, "Passphrase must be a string.");
+            closesocket(clientSock);
+            return;
+        }
+        std::string passphrase = passVal.get_str();
+        if (passphrase.size() < 8 || passphrase.size() > 256) {
+            SendJsonError(clientSock, 400, "Passphrase must be between 8 and 256 characters.");
+            closesocket(clientSock);
+            return;
+        }
+        for (size_t i = 0; i < passphrase.size(); ++i) {
+            unsigned char ch = static_cast<unsigned char>(passphrase[i]);
+            if (ch < 32 || ch == 127) {
+                SendJsonError(clientSock, 400, "Passphrase contains unsupported control characters.");
+                closesocket(clientSock);
+                return;
+            }
+        }
+
+        Array rpcParams;
+        rpcParams.push_back(passphrase);
+        Value rpcRes;
+        std::string rpcErr;
+        bool ok = ExecuteInProcessRpc("encryptwallet", rpcParams, rpcRes, rpcErr);
+
+        // Scrub temporary passphrase buffer in memory immediately
+        if (!passphrase.empty()) {
+            std::memset(&passphrase[0], 0, passphrase.size());
+            passphrase.clear();
+        }
+
+        if (!ok) {
+            SendJsonError(clientSock, 502, rpcErr);
+        } else {
+            std::string msg = "Wallet encrypted. Daemon is flushing wallet.dat and stopping safely - reopen PhoeniX to unlock.";
+            if (rpcRes.type() == str_type && !TrimAscii(rpcRes.get_str()).empty()) {
+                msg = rpcRes.get_str();
+            }
+            Object resp;
+            resp.push_back(Pair("ok", true));
+            resp.push_back(Pair("restarting", true));
+            resp.push_back(Pair("message", msg));
+            SendJsonResponse(clientSock, 200, Value(resp));
+        }
         closesocket(clientSock);
         return;
     }
@@ -1090,14 +1228,42 @@ static void ThreadPhoenixAcceptLoop(void* parg)
     }
 }
 
+static std::string IssueFreshLaunchUrl()
+{
+    std::string bootTok = GenerateRandomTokenHex(32);
+    int boundPort = 0;
+    {
+        LOCK(cs_phoenixState);
+        g_strBootToken = bootTok;
+        g_fBootConsumed = false;
+        g_nBootIssuedAt = GetTime();
+        boundPort = g_nListenPort;
+    }
+    std::ostringstream url;
+    url << "http://127.0.0.1:" << boundPort << "/auth?token=" << bootTok;
+    return url.str();
+}
+
 static void OpenSystemBrowser(const std::string& url)
 {
+    // Default to a dedicated chromeless app window (no address bar, tabs, or browser menu).
+    // Pass -phoenixtab to force opening inside a normal browser tab instead.
     const bool fForceTab = GetBoolArg("-phoenixtab", false);
-    boost::filesystem::path profileDir = GetDataDir() / "phoenix-ui-profile";
-    std::string profileStr = profileDir.string();
 
 #ifdef WIN32
-    const bool fSafeProfile = (profileStr.find('"') == std::string::npos);
+    // Keep the ephemeral browser shell profile in host %TEMP% (never on the USB drive)
+    // so zero Chromium cache bloat is written to flash storage. No keys or secrets live here.
+    std::string profileStr;
+    char tmpBuf[MAX_PATH] = {0};
+    DWORD tmpLen = GetTempPathA(MAX_PATH, tmpBuf);
+    if (tmpLen > 0 && tmpLen < MAX_PATH) {
+        profileStr = std::string(tmpBuf, tmpLen);
+        if (!profileStr.empty() && profileStr[profileStr.size() - 1] != '\\' && profileStr[profileStr.size() - 1] != '/') {
+            profileStr.push_back('\\');
+        }
+        profileStr += "XCCX-PhoeniX-UI";
+    }
+    const bool fSafeProfile = (!profileStr.empty() && profileStr.find('"') == std::string::npos);
     if (!fForceTab) {
         std::vector<std::string> candidates;
         const char* pf86 = std::getenv("ProgramFiles(x86)");
@@ -1109,6 +1275,7 @@ static void OpenSystemBrowser(const std::string& url)
         if (pf86) candidates.push_back(std::string(pf86) + "\\Google\\Chrome\\Application\\chrome.exe");
         if (localApp) candidates.push_back(std::string(localApp) + "\\Google\\Chrome\\Application\\chrome.exe");
         if (pf64) candidates.push_back(std::string(pf64) + "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe");
+        if (localApp) candidates.push_back(std::string(localApp) + "\\BraveSoftware\\Brave-Browser\\Application\\brave.exe");
 
         for (size_t i = 0; i < candidates.size(); ++i) {
             DWORD attrs = GetFileAttributesA(candidates[i].c_str());
@@ -1117,9 +1284,10 @@ static void OpenSystemBrowser(const std::string& url)
             }
             std::ostringstream cmd;
             cmd << "\"" << candidates[i] << "\""
-                << " --app=" << url
+                << " \"--app=" << url << "\""
                 << " --window-size=1280,840"
-                << " --no-first-run --no-default-browser-check";
+                << " --no-first-run --no-default-browser-check"
+                << " --disable-extensions --disable-sync";
             if (fSafeProfile) {
                 cmd << " --user-data-dir=\"" << profileStr << "\"";
             }
@@ -1148,6 +1316,13 @@ static void OpenSystemBrowser(const std::string& url)
     }
     ShellExecuteA(NULL, "open", url.c_str(), NULL, NULL, SW_SHOWNORMAL);
 #elif defined(__APPLE__)
+    const char* tmpEnv = std::getenv("TMPDIR");
+    std::string profileStr = (tmpEnv && tmpEnv[0] != '\0') ? std::string(tmpEnv) : std::string("/tmp/");
+    if (!profileStr.empty() && profileStr[profileStr.size() - 1] != '/') {
+        profileStr.push_back('/');
+    }
+    profileStr += "XCCX-PhoeniX-UI";
+
     if (!fForceTab) {
         const char* appBrowsers[] = {
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -1166,6 +1341,9 @@ static void OpenSystemBrowser(const std::string& url)
                         const_cast<char*>(appArg.c_str()),
                         const_cast<char*>("--window-size=1280,840"),
                         const_cast<char*>("--no-first-run"),
+                        const_cast<char*>("--no-default-browser-check"),
+                        const_cast<char*>("--disable-extensions"),
+                        const_cast<char*>("--disable-sync"),
                         const_cast<char*>(userDirArg.c_str()),
                         NULL
                     };
@@ -1183,6 +1361,13 @@ static void OpenSystemBrowser(const std::string& url)
         _exit(127);
     }
 #else
+    const char* tmpEnv = std::getenv("TMPDIR");
+    std::string profileStr = (tmpEnv && tmpEnv[0] != '\0') ? std::string(tmpEnv) : std::string("/tmp/");
+    if (!profileStr.empty() && profileStr[profileStr.size() - 1] != '/') {
+        profileStr.push_back('/');
+    }
+    profileStr += "XCCX-PhoeniX-UI";
+
     if (!fForceTab) {
         const char* appBrowsers[] = { "google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser", NULL };
         std::string appArg = "--app=" + url;
@@ -1195,6 +1380,9 @@ static void OpenSystemBrowser(const std::string& url)
                     const_cast<char*>(appArg.c_str()),
                     const_cast<char*>("--window-size=1280,840"),
                     const_cast<char*>("--no-first-run"),
+                    const_cast<char*>("--no-default-browser-check"),
+                    const_cast<char*>("--disable-extensions"),
+                    const_cast<char*>("--disable-sync"),
                     const_cast<char*>(userDirArg.c_str()),
                     NULL
                 };
@@ -1256,17 +1444,28 @@ bool ConfigurePortableDataDir(bool fDefaultPortable)
     }
 
     boost::filesystem::path exeDir = GetExecutableDirectory();
-    boost::filesystem::path portableDir = exeDir / "data";
+    boost::filesystem::path targetDir = exeDir / "data";
+    bool isPortable = true;
+#ifdef WIN32
+    std::string resolvedDirStr;
+    if (!ResolvePhoenixWindowsDataDir(exeDir.string(), resolvedDirStr, isPortable)) {
+        ExitProcess(0);
+    }
+    targetDir = boost::filesystem::path(resolvedDirStr);
+    if (!GetBoolArg("-phoenixnobrowser", false) && TryReopenExistingPhoenixInstance(targetDir.string())) {
+        ExitProcess(0);
+    }
+#endif
     boost::system::error_code ec;
-    boost::filesystem::create_directories(portableDir, ec);
-    if (ec || !boost::filesystem::is_directory(portableDir)) {
-        fprintf(stderr, "  [!] Warning: could not create portable data folder %s (%s)\n",
-                portableDir.string().c_str(), ec.message().c_str());
+    boost::filesystem::create_directories(targetDir, ec);
+    if (ec || !boost::filesystem::is_directory(targetDir)) {
+        fprintf(stderr, "  [!] Warning: could not create data folder %s (%s)\n",
+                targetDir.string().c_str(), ec.message().c_str());
         return false;
     }
 
-    mapArgs["-datadir"] = portableDir.string();
-    g_fPortableActive = true;
+    mapArgs["-datadir"] = targetDir.string();
+    g_fPortableActive = isPortable;
     return true;
 }
 
@@ -1345,13 +1544,9 @@ bool StartPhoenixUI()
 
     if (!GetBoolArg("-phoenixnobrowser", false)) {
 #ifdef WIN32
-        const bool fUseBrowser = GetBoolArg("-phoenixtab", false) || GetBoolArg("-phoenixbrowser", false);
-        if (!fUseBrowser) {
-            std::string wvProfile = (GetDataDir() / "phoenix-webview2").string();
-            if (!StartPhoenixWin32Window(launchUrl, wvProfile, &OpenSystemBrowser)) {
-                OpenSystemBrowser(launchUrl);
-            }
-        } else {
+        // Start lightweight native Win32 system tray controller (opens default browser,
+        // allows one-click reopen or Safe Shutdown to flush wallet.dat before USB eject).
+        if (!StartPhoenixWin32Window(launchUrl, GetDataDir().string(), &OpenSystemBrowser, &IssueFreshLaunchUrl)) {
             OpenSystemBrowser(launchUrl);
         }
 #else
