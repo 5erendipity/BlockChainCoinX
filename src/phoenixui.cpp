@@ -18,7 +18,9 @@
 #ifndef WIN32
 #include <unistd.h>
 #include <limits.h>
+#include <signal.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #endif
 
 #include "compat.h"
@@ -41,6 +43,7 @@
 #include "util.h"
 
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 
 #include <algorithm>
 #include <cctype>
@@ -85,6 +88,27 @@ static bool g_fBootConsumed = false;
 static int64_t g_nBootIssuedAt = 0;
 static std::map<std::string, std::string> g_mapLabels;
 static bool g_fLabelsLoaded = false;
+static bool g_fResyncTriggered = false;
+
+static const char* kDefaultCoreBootstrapUrl =
+    "https://139.180.174.204/bootstrap/xccx-core-latest.tar.gz";
+
+static bool IsValidBootstrapHttpsUrl(const std::string& url);
+static void WriteBootstrapStatusFile(
+    const boost::filesystem::path& dataDir,
+    const std::string& phase,
+    double percent,
+    int64_t bytesDone,
+    int64_t bytesTotal,
+    int64_t etaSec,
+    const std::string& message);
+static bool SpawnBootstrapResyncWorker(
+    const std::string& dataDir,
+    const std::string& mode,
+    const std::string& url,
+    int port,
+    std::string& errOut);
+static void RunPhoenixBootstrapWorker();
 
 static std::string ToLowerAscii(const std::string& in)
 {
@@ -305,13 +329,26 @@ static Value LoadBootstrapStatusValue()
 static std::set<std::string> BuildAllowedRpcSet()
 {
     std::set<std::string> allowed;
+    allowed.insert("help");
     allowed.insert("getinfo");
     allowed.insert("getstakinginfo");
     allowed.insert("getpeerinfo");
+    allowed.insert("getconnectioncount");
+    allowed.insert("getdifficulty");
+    allowed.insert("getcheckpoint");
+    allowed.insert("getmininginfo");
+    allowed.insert("getnettotals");
     allowed.insert("getblockcount");
     allowed.insert("getblockhash");
     allowed.insert("getbestblockhash");
     allowed.insert("getblock");
+    allowed.insert("getblockbynumber");
+    allowed.insert("getrawmempool");
+    allowed.insert("getrawtransaction");
+    allowed.insert("decoderawtransaction");
+    allowed.insert("getbalance");
+    allowed.insert("listaccounts");
+    allowed.insert("getaddressesbyaccount");
     allowed.insert("listtransactions");
     allowed.insert("gettransaction");
     allowed.insert("listreceivedbyaddress");
@@ -324,6 +361,17 @@ static std::set<std::string> BuildAllowedRpcSet()
     allowed.insert("walletpassphrase");
     allowed.insert("walletlock");
     allowed.insert("settxfee");
+    allowed.insert("dumpprivkey");
+    allowed.insert("importprivkey");
+    allowed.insert("dumpwallet");
+    allowed.insert("importwallet");
+    allowed.insert("backupwallet");
+    allowed.insert("checkwallet");
+    allowed.insert("repairwallet");
+    allowed.insert("addnode");
+    allowed.insert("getaddednodeinfo");
+    allowed.insert("signmessage");
+    allowed.insert("verifymessage");
     return allowed;
 }
 
@@ -838,6 +886,16 @@ static void HandleClientConnection(SOCKET clientSock)
             return;
         }
 
+        if (req.method == "GET" && req.path == "/api/resync-status") {
+            Object resp;
+            resp.push_back(Pair("resyncWorker", false));
+            resp.push_back(Pair("stopping", g_fResyncTriggered));
+            resp.push_back(Pair("bootstrapStatus", LoadBootstrapStatusValue()));
+            SendJsonResponse(clientSock, 200, Value(resp));
+            closesocket(clientSock);
+            return;
+        }
+
         const PhoenixStaticAsset* asset = FindPhoenixStaticAsset(req.path.c_str());
         if (!asset) {
             SendJsonError(clientSock, 404, "Not found.");
@@ -1033,6 +1091,80 @@ static void HandleClientConnection(SOCKET clientSock)
         Object resp;
         resp.push_back(Pair("ok", true));
         resp.push_back(Pair("message", "Daemon stopping gracefully."));
+        SendJsonResponse(clientSock, 200, Value(resp));
+        closesocket(clientSock);
+        StartShutdown();
+        return;
+    }
+
+    if (req.path == "/api/node/bootstrap-resync") {
+        const Value& confVal = find_value(bodyObj, "confirm");
+        if (confVal.type() != bool_type || !confVal.get_bool()) {
+            SendJsonError(clientSock, 400, "Explicit confirm: true required for bootstrap resync.");
+            closesocket(clientSock);
+            return;
+        }
+
+        const Value& modeVal = find_value(bodyObj, "mode");
+        std::string mode = (modeVal.type() == str_type) ? ToLowerAscii(TrimAscii(modeVal.get_str())) : "bootstrap";
+        if (mode != "bootstrap" && mode != "p2p") {
+            SendJsonError(clientSock, 400, "Invalid resync mode (expected 'bootstrap' or 'p2p').");
+            closesocket(clientSock);
+            return;
+        }
+
+        const Value& urlVal = find_value(bodyObj, "url");
+        std::string url = (urlVal.type() == str_type) ? TrimAscii(urlVal.get_str()) : "";
+        if (mode == "bootstrap") {
+            if (url.empty()) {
+                url = kDefaultCoreBootstrapUrl;
+            }
+            if (!IsValidBootstrapHttpsUrl(url)) {
+                SendJsonError(clientSock, 400, "Bootstrap URL must be a valid https://...tar.gz URL.");
+                closesocket(clientSock);
+                return;
+            }
+        } else {
+            url.clear();
+        }
+
+        {
+            LOCK(cs_phoenixState);
+            if (g_fResyncTriggered) {
+                SendJsonError(clientSock, 409, "Bootstrap resync is already in progress.");
+                closesocket(clientSock);
+                return;
+            }
+            g_fResyncTriggered = true;
+        }
+
+        boost::filesystem::path dataDir = GetDataDir();
+        WriteBootstrapStatusFile(
+            dataDir,
+            "downloading",
+            0.0,
+            -1,
+            -1,
+            -1,
+            "Stopping XCCX daemon cleanly before replacing block data (wallet.dat preserved)...");
+
+        std::string spawnErr;
+        if (!SpawnBootstrapResyncWorker(dataDir.string(), mode, url, port, spawnErr)) {
+            {
+                LOCK(cs_phoenixState);
+                g_fResyncTriggered = false;
+            }
+            WriteBootstrapStatusFile(dataDir, "error", -1.0, -1, -1, -1, spawnErr);
+            SendJsonError(clientSock, 500, spawnErr);
+            closesocket(clientSock);
+            return;
+        }
+
+        Object resp;
+        resp.push_back(Pair("ok", true));
+        resp.push_back(Pair("mode", mode));
+        resp.push_back(Pair("port", port));
+        resp.push_back(Pair("message", "Daemon stopping cleanly. Bootstrap resync worker active."));
         SendJsonResponse(clientSock, 200, Value(resp));
         closesocket(clientSock);
         StartShutdown();
@@ -1244,6 +1376,58 @@ static std::string IssueFreshLaunchUrl()
     return url.str();
 }
 
+// Pre-seed the ephemeral host browser profile so Edge/Chrome/Brave NEVER offer
+// to save, autofill, or sync wallet passphrases to the host PC.
+static void HardenBrowserProfileDir(const std::string& profileStr)
+{
+    if (profileStr.empty()) return;
+    boost::system::error_code ec;
+    boost::filesystem::path defaultDir = boost::filesystem::path(profileStr) / "Default";
+    boost::filesystem::create_directories(defaultDir, ec);
+    if (ec) return;
+
+    // Remove any previously created Chromium password database files if present.
+    boost::filesystem::remove(defaultDir / "Login Data", ec);
+    boost::filesystem::remove(defaultDir / "Login Data-journal", ec);
+    boost::filesystem::remove(defaultDir / "Login Data For Account", ec);
+    boost::filesystem::remove(defaultDir / "Login Data For Account-journal", ec);
+
+    boost::filesystem::path prefsPath = defaultDir / "Preferences";
+    bool needsWrite = true;
+    if (boost::filesystem::is_regular_file(prefsPath, ec)) {
+        std::ifstream ifs(prefsPath.string().c_str(), std::ios::in | std::ios::binary);
+        if (ifs.good()) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            std::string existing = oss.str();
+            if (existing.find("\"credentials_enable_service\":false") != std::string::npos &&
+                existing.find("\"password_manager_enabled\":false") != std::string::npos) {
+                needsWrite = false;
+            }
+        }
+    }
+    if (needsWrite) {
+        std::ofstream ofs(prefsPath.string().c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+        if (ofs.good()) {
+            ofs << "{"
+                << "\"credentials_enable_service\":false,"
+                << "\"credentials_enable_autosignin\":false,"
+                << "\"profile\":{"
+                <<   "\"password_manager_enabled\":false,"
+                <<   "\"password_manager_leak_detection\":false"
+                << "},"
+                << "\"autofill\":{"
+                <<   "\"profile_enabled\":false,"
+                <<   "\"credit_card_enabled\":false"
+                << "},"
+                << "\"browser\":{"
+                <<   "\"has_seen_welcome_page\":true"
+                << "}"
+                << "}";
+        }
+    }
+}
+
 static void OpenSystemBrowser(const std::string& url)
 {
     // Default to a dedicated chromeless app window (no address bar, tabs, or browser menu).
@@ -1264,6 +1448,9 @@ static void OpenSystemBrowser(const std::string& url)
         profileStr += "XCCX-PhoeniX-UI";
     }
     const bool fSafeProfile = (!profileStr.empty() && profileStr.find('"') == std::string::npos);
+    if (fSafeProfile) {
+        HardenBrowserProfileDir(profileStr);
+    }
     if (!fForceTab) {
         std::vector<std::string> candidates;
         const char* pf86 = std::getenv("ProgramFiles(x86)");
@@ -1287,7 +1474,8 @@ static void OpenSystemBrowser(const std::string& url)
                 << " \"--app=" << url << "\""
                 << " --window-size=1280,840"
                 << " --no-first-run --no-default-browser-check"
-                << " --disable-extensions --disable-sync";
+                << " --disable-extensions --disable-sync"
+                << " --disable-features=AutofillServerCommunication,PasswordManagerOnboarding";
             if (fSafeProfile) {
                 cmd << " --user-data-dir=\"" << profileStr << "\"";
             }
@@ -1322,6 +1510,7 @@ static void OpenSystemBrowser(const std::string& url)
         profileStr.push_back('/');
     }
     profileStr += "XCCX-PhoeniX-UI";
+    HardenBrowserProfileDir(profileStr);
 
     if (!fForceTab) {
         const char* appBrowsers[] = {
@@ -1344,6 +1533,7 @@ static void OpenSystemBrowser(const std::string& url)
                         const_cast<char*>("--no-default-browser-check"),
                         const_cast<char*>("--disable-extensions"),
                         const_cast<char*>("--disable-sync"),
+                        const_cast<char*>("--disable-features=AutofillServerCommunication,PasswordManagerOnboarding"),
                         const_cast<char*>(userDirArg.c_str()),
                         NULL
                     };
@@ -1367,6 +1557,7 @@ static void OpenSystemBrowser(const std::string& url)
         profileStr.push_back('/');
     }
     profileStr += "XCCX-PhoeniX-UI";
+    HardenBrowserProfileDir(profileStr);
 
     if (!fForceTab) {
         const char* appBrowsers[] = { "google-chrome", "chromium", "chromium-browser", "microsoft-edge", "brave-browser", NULL };
@@ -1383,6 +1574,7 @@ static void OpenSystemBrowser(const std::string& url)
                     const_cast<char*>("--no-default-browser-check"),
                     const_cast<char*>("--disable-extensions"),
                     const_cast<char*>("--disable-sync"),
+                    const_cast<char*>("--disable-features=AutofillServerCommunication,PasswordManagerOnboarding"),
                     const_cast<char*>(userDirArg.c_str()),
                     NULL
                 };
@@ -1401,6 +1593,966 @@ static void OpenSystemBrowser(const std::string& url)
         _exit(127);
     }
 #endif
+}
+
+static void SleepMs(unsigned int ms)
+{
+#ifdef WIN32
+    Sleep(ms);
+#else
+    usleep(ms * 1000);
+#endif
+}
+
+static std::string GetSelfExecutablePath()
+{
+#ifdef WIN32
+    char pathBuf[MAX_PATH] = {0};
+    DWORD len = GetModuleFileNameA(NULL, pathBuf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::string(pathBuf, len);
+    }
+#elif defined(__APPLE__)
+    char pathBuf[PATH_MAX] = {0};
+    uint32_t size = sizeof(pathBuf);
+    if (_NSGetExecutablePath(pathBuf, &size) == 0) {
+        boost::system::error_code ec;
+        boost::filesystem::path canonical = boost::filesystem::canonical(boost::filesystem::path(pathBuf), ec);
+        if (!ec) return canonical.string();
+        return std::string(pathBuf);
+    }
+#else
+    char pathBuf[PATH_MAX] = {0};
+    ssize_t len = readlink("/proc/self/exe", pathBuf, sizeof(pathBuf) - 1);
+    if (len > 0) {
+        pathBuf[len] = '\0';
+        return std::string(pathBuf);
+    }
+#endif
+    return "";
+}
+
+static bool IsValidBootstrapHttpsUrl(const std::string& url)
+{
+    if (url.size() < 16 || url.size() > 512) return false;
+    if (url.compare(0, 8, "https://") != 0) return false;
+    std::string lower = ToLowerAscii(url);
+    if (lower.size() < 7 || lower.compare(lower.size() - 7, 7, ".tar.gz") != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < url.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(url[i]);
+        bool ok = (c >= 'A' && c <= 'Z') ||
+                  (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '~' || c == ':' ||
+                  c == '/' || c == '?' || c == '%' || c == '+' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static CCriticalSection cs_workerStatus;
+static std::string g_strWorkerStatusJson = "{\"resyncWorker\":true,\"bootstrapStatus\":null}";
+static volatile bool g_fWorkerHttpStop = false;
+static SOCKET g_hWorkerListenSocket = INVALID_SOCKET;
+static int g_nWorkerPort = 33180;
+
+static void WriteBootstrapStatusFile(
+    const boost::filesystem::path& dataDir,
+    const std::string& phase,
+    double percent,
+    int64_t bytesDone,
+    int64_t bytesTotal,
+    int64_t etaSec,
+    const std::string& message)
+{
+    Object statusObj;
+    statusObj.push_back(Pair("phase", phase));
+    if (percent >= 0.0) {
+        double p = (percent > 100.0) ? 100.0 : percent;
+        statusObj.push_back(Pair("percent", p));
+    } else {
+        statusObj.push_back(Pair("percent", Value::null));
+    }
+    statusObj.push_back(Pair("bytesDone", (bytesDone >= 0) ? Value(static_cast<double>(bytesDone)) : Value::null));
+    statusObj.push_back(Pair("bytesTotal", (bytesTotal >= 0) ? Value(static_cast<double>(bytesTotal)) : Value::null));
+    statusObj.push_back(Pair("etaSec", (etaSec >= 0) ? Value(static_cast<double>(etaSec)) : Value::null));
+    statusObj.push_back(Pair("message", SanitizeBootstrapMessage(message)));
+    statusObj.push_back(Pair("updatedAt", static_cast<double>(GetTime())));
+
+    Object wrap;
+    wrap.push_back(Pair("resyncWorker", true));
+    wrap.push_back(Pair("bootstrapStatus", Value(statusObj)));
+    {
+        LOCK(cs_workerStatus);
+        g_strWorkerStatusJson = write_string(Value(wrap), false);
+    }
+
+    boost::system::error_code ec;
+    boost::filesystem::path finalPath = dataDir / "phoenix-bootstrap-status.json";
+    boost::filesystem::path tmpPath = dataDir / "phoenix-bootstrap-status.json.tmp";
+    std::string payload = write_string(Value(statusObj), false);
+    {
+        std::ofstream ofs(tmpPath.string().c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!ofs.good()) return;
+        ofs << payload;
+        ofs.flush();
+        if (!ofs.good()) return;
+    }
+#ifdef WIN32
+    if (!MoveFileExA(tmpPath.string().c_str(), finalPath.string().c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        boost::filesystem::remove(finalPath, ec);
+        boost::filesystem::rename(tmpPath, finalPath, ec);
+    }
+#else
+    boost::filesystem::rename(tmpPath, finalPath, ec);
+#endif
+}
+
+static void ThreadBootstrapWorkerHttpLoop(void* parg)
+{
+    int port = g_nWorkerPort;
+    SOCKET listenSock = INVALID_SOCKET;
+
+    // Wait up to 15 seconds for parent daemon to release the loopback UI port
+    for (int attempt = 0; attempt < 60 && !g_fWorkerHttpStop; ++attempt) {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (s != INVALID_SOCKET) {
+#ifdef WIN32
+#ifdef SO_EXCLUSIVEADDRUSE
+            int exclusive = 1;
+            setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+#endif
+#else
+            int reuse = 1;
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
+            struct sockaddr_in addr;
+            std::memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = htons(static_cast<unsigned short>(port));
+            if (bind(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 && listen(s, 16) == 0) {
+                listenSock = s;
+                break;
+            }
+            closesocket(s);
+        }
+        SleepMs(250);
+    }
+
+    if (listenSock == INVALID_SOCKET) {
+        return;
+    }
+    g_hWorkerListenSocket = listenSock;
+
+    while (!g_fWorkerHttpStop) {
+        struct sockaddr_in clientAddr;
+        socklen_t addrLen = sizeof(clientAddr);
+        SOCKET clientSock = accept(listenSock, reinterpret_cast<struct sockaddr*>(&clientAddr), &addrLen);
+        if (clientSock == INVALID_SOCKET) {
+            if (g_fWorkerHttpStop) break;
+            SleepMs(50);
+            continue;
+        }
+        if (ntohl(clientAddr.sin_addr.s_addr) != INADDR_LOOPBACK) {
+            closesocket(clientSock);
+            continue;
+        }
+
+#ifdef WIN32
+        DWORD tv = 5000;
+        setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(clientSock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+
+        HttpRequest req;
+        int errStatus = 400;
+        std::string errMsg;
+        if (ReadHttpRequest(clientSock, req, errStatus, errMsg) && CheckHostHeader(req, port)) {
+            if ((req.method == "GET" || req.method == "POST") &&
+                (req.path == "/api/resync-status" || req.path == "/api/meta")) {
+                std::string json;
+                {
+                    LOCK(cs_workerStatus);
+                    json = g_strWorkerStatusJson;
+                }
+                SendHttpResponse(clientSock, 200, "application/json; charset=utf-8", json.data(), json.size());
+            } else {
+                SendJsonError(clientSock, 503, "PhoeniX bootstrap resync in progress.");
+            }
+        }
+        closesocket(clientSock);
+    }
+
+    if (g_hWorkerListenSocket != INVALID_SOCKET) {
+        closesocket(g_hWorkerListenSocket);
+        g_hWorkerListenSocket = INVALID_SOCKET;
+    }
+}
+
+static void StopWorkerHttpServer()
+{
+    g_fWorkerHttpStop = true;
+    SOCKET s = g_hWorkerListenSocket;
+    if (s != INVALID_SOCKET) {
+#ifdef WIN32
+        shutdown(s, SD_BOTH);
+#else
+        shutdown(s, SHUT_RDWR);
+#endif
+        closesocket(s);
+        g_hWorkerListenSocket = INVALID_SOCKET;
+    }
+    SleepMs(200);
+}
+
+#ifdef WIN32
+static std::string QuoteWinArg(const std::string& arg)
+{
+    bool needsQuote = arg.empty();
+    for (size_t i = 0; i < arg.size(); ++i) {
+        if (arg[i] == ' ' || arg[i] == '\t' || arg[i] == '"') {
+            needsQuote = true;
+            break;
+        }
+    }
+    if (!needsQuote) return arg;
+    std::string out = "\"";
+    for (size_t i = 0; i < arg.size(); ++i) {
+        if (arg[i] == '"') {
+            out += "\\\"";
+        } else {
+            out.push_back(arg[i]);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+static std::string GetWinSystemToolPath(const char* toolName)
+{
+    char sysDir[MAX_PATH] = {0};
+    UINT n = GetSystemDirectoryA(sysDir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        std::string p(sysDir, n);
+        if (!p.empty() && p[p.size() - 1] != '\\') p.push_back('\\');
+        p += toolName;
+        DWORD attrs = GetFileAttributesA(p.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            return p;
+        }
+    }
+    return std::string(toolName);
+}
+#endif
+
+struct DownloadProgressCtx {
+    boost::filesystem::path dataDir;
+    boost::filesystem::path partPath;
+    int64_t expectedBytes;
+    int64_t startedAt;
+};
+
+static bool RunToolSync(
+    const std::string& exePath,
+    const std::vector<std::string>& args,
+    bool captureStdout,
+    std::string& stdoutOut,
+    int& exitCodeOut,
+    DownloadProgressCtx* progressCtx)
+{
+    stdoutOut.clear();
+    exitCodeOut = -1;
+
+#ifdef WIN32
+    std::ostringstream cmd;
+    cmd << QuoteWinArg(exePath);
+    for (size_t i = 0; i < args.size(); ++i) {
+        cmd << " " << QuoteWinArg(args[i]);
+    }
+    std::string cmdStr = cmd.str();
+    std::vector<char> cmdBuf(cmdStr.begin(), cmdStr.end());
+    cmdBuf.push_back('\0');
+
+    SECURITY_ATTRIBUTES sa;
+    std::memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE hReadPipe = NULL;
+    HANDLE hWritePipe = NULL;
+    if (captureStdout) {
+        if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
+            return false;
+        }
+        SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    std::memset(&si, 0, sizeof(si));
+    std::memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (captureStdout) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hWritePipe;
+        si.hStdError = hWritePipe;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+
+    BOOL ok = CreateProcessA(
+        exePath.c_str(),
+        &cmdBuf[0],
+        NULL, NULL,
+        captureStdout ? TRUE : FALSE,
+        CREATE_NO_WINDOW,
+        NULL, NULL,
+        &si, &pi);
+
+    if (hWritePipe) {
+        CloseHandle(hWritePipe);
+        hWritePipe = NULL;
+    }
+    if (!ok) {
+        if (hReadPipe) CloseHandle(hReadPipe);
+        return false;
+    }
+
+    if (captureStdout) {
+        char buf[4096];
+        DWORD bytesRead = 0;
+        while (ReadFile(hReadPipe, buf, sizeof(buf), &bytesRead, NULL) && bytesRead > 0) {
+            if (stdoutOut.size() < 2 * 1024 * 1024) {
+                stdoutOut.append(buf, bytesRead);
+            }
+        }
+        CloseHandle(hReadPipe);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    } else {
+        while (WaitForSingleObject(pi.hProcess, 450) == WAIT_TIMEOUT) {
+            if (progressCtx) {
+                boost::system::error_code ec;
+                uintmax_t sz = boost::filesystem::is_regular_file(progressCtx->partPath, ec)
+                    ? boost::filesystem::file_size(progressCtx->partPath, ec) : 0;
+                int64_t done = ec ? 0 : static_cast<int64_t>(sz);
+                int64_t total = progressCtx->expectedBytes;
+                double pct = -1.0;
+                int64_t eta = -1;
+                int64_t elapsed = GetTime() - progressCtx->startedAt;
+                if (total > 0 && done >= 0) {
+                    pct = (static_cast<double>(done) * 100.0) / static_cast<double>(total);
+                    if (pct > 99.5) pct = 99.5;
+                    if (elapsed >= 2 && done > 0 && total > done) {
+                        double bps = static_cast<double>(done) / static_cast<double>(elapsed);
+                        if (bps > 100.0) {
+                            eta = static_cast<int64_t>(static_cast<double>(total - done) / bps);
+                        }
+                    }
+                }
+                std::ostringstream msg;
+                msg << "Downloading verified bootstrap archive (" << (done / (1024 * 1024)) << " MB";
+                if (total > 0) {
+                    msg << " / " << (total / (1024 * 1024)) << " MB";
+                }
+                msg << ")...";
+                WriteBootstrapStatusFile(progressCtx->dataDir, "downloading", pct, done, total, eta, msg.str());
+            }
+        }
+    }
+
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    exitCodeOut = static_cast<int>(code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return true;
+#else
+    int pipefd[2] = {-1, -1};
+    if (captureStdout && pipe(pipefd) != 0) {
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (captureStdout) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+        }
+        return false;
+    }
+    if (pid == 0) {
+        if (captureStdout) {
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+            close(pipefd[1]);
+        }
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>(exePath.c_str()));
+        for (size_t i = 0; i < args.size(); ++i) {
+            argv.push_back(const_cast<char*>(args[i].c_str()));
+        }
+        argv.push_back(NULL);
+        execvp(exePath.c_str(), &argv[0]);
+        _exit(127);
+    }
+    if (captureStdout) {
+        close(pipefd[1]);
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+            if (stdoutOut.size() < 2 * 1024 * 1024) {
+                stdoutOut.append(buf, static_cast<size_t>(n));
+            }
+        }
+        close(pipefd[0]);
+    }
+    int status = 0;
+    while (true) {
+        pid_t w = waitpid(pid, &status, progressCtx ? WNOHANG : 0);
+        if (w == pid) break;
+        if (w < 0) return false;
+        if (progressCtx) {
+            boost::system::error_code ec;
+            uintmax_t sz = boost::filesystem::is_regular_file(progressCtx->partPath, ec)
+                ? boost::filesystem::file_size(progressCtx->partPath, ec) : 0;
+            int64_t done = ec ? 0 : static_cast<int64_t>(sz);
+            int64_t total = progressCtx->expectedBytes;
+            double pct = (total > 0) ? ((static_cast<double>(done) * 100.0) / static_cast<double>(total)) : -1.0;
+            if (pct > 99.5) pct = 99.5;
+            std::ostringstream msg;
+            msg << "Downloading verified bootstrap archive (" << (done / (1024 * 1024)) << " MB)...";
+            WriteBootstrapStatusFile(progressCtx->dataDir, "downloading", pct, done, total, -1, msg.str());
+            SleepMs(450);
+        }
+    }
+    exitCodeOut = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    return true;
+#endif
+}
+
+static bool ParseContentLengthFromHeaders(const std::string& headers, int64_t& lenOut)
+{
+    lenOut = -1;
+    std::istringstream iss(headers);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line[line.size() - 1] == '\r') {
+            line.erase(line.size() - 1);
+        }
+        std::string low = ToLowerAscii(line);
+        if (low.compare(0, 15, "content-length:") == 0) {
+            std::string val = TrimAscii(line.substr(15));
+            if (!val.empty()) {
+                int64_t parsed = 0;
+                bool valid = true;
+                for (size_t i = 0; i < val.size(); ++i) {
+                    if (val[i] < '0' || val[i] > '9') {
+                        valid = false;
+                        break;
+                    }
+                    if (parsed > (100000000000LL)) {
+                        valid = false;
+                        break;
+                    }
+                    parsed = parsed * 10 + (val[i] - '0');
+                }
+                if (valid && parsed > 0) {
+                    lenOut = parsed;
+                }
+            }
+        }
+    }
+    return lenOut > 0;
+}
+
+static bool ParseExpectedSha256Hex(const std::string& text, std::string& hexOut)
+{
+    std::string trimmed = TrimAscii(text);
+    if (trimmed.size() < 64) return false;
+    std::string cand = ToLowerAscii(trimmed.substr(0, 64));
+    for (size_t i = 0; i < 64; ++i) {
+        char c = cand[i];
+        bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!isHex) return false;
+    }
+    hexOut = cand;
+    return true;
+}
+
+static bool ComputeFileSha256Hex(
+    const boost::filesystem::path& filePath,
+    const boost::filesystem::path& dataDir,
+    std::string& hexOut)
+{
+    hexOut.clear();
+    boost::system::error_code ec;
+    int64_t total = boost::filesystem::is_regular_file(filePath, ec)
+        ? static_cast<int64_t>(boost::filesystem::file_size(filePath, ec)) : -1;
+
+    std::ifstream ifs(filePath.string().c_str(), std::ios::in | std::ios::binary);
+    if (!ifs.good()) return false;
+
+    SHA256_CTX ctx;
+    SHA256_Init(&ctx);
+    std::vector<char> buf(256 * 1024);
+    int64_t hashed = 0;
+    int64_t lastReported = 0;
+    while (ifs.good()) {
+        ifs.read(&buf[0], static_cast<std::streamsize>(buf.size()));
+        std::streamsize got = ifs.gcount();
+        if (got <= 0) break;
+        SHA256_Update(&ctx, &buf[0], static_cast<size_t>(got));
+        hashed += static_cast<int64_t>(got);
+        if (total > 0 && (hashed - lastReported) >= (8 * 1024 * 1024)) {
+            lastReported = hashed;
+            double pct = (static_cast<double>(hashed) * 100.0) / static_cast<double>(total);
+            WriteBootstrapStatusFile(dataDir, "verifying", pct, hashed, total, -1, "Verifying SHA-256 integrity before touching existing blocks...");
+        }
+    }
+    if (ifs.bad()) return false;
+
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256_Final(digest, &ctx);
+
+    static const char* kHex = "0123456789abcdef";
+    hexOut.reserve(64);
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
+        hexOut.push_back(kHex[(digest[i] >> 4) & 0x0F]);
+        hexOut.push_back(kHex[digest[i] & 0x0F]);
+    }
+    return true;
+}
+
+static bool ValidateBootstrapTarListing(const std::string& listing, std::string& errOut)
+{
+    std::istringstream iss(listing);
+    std::string line;
+    bool hasTxLevelDb = false;
+    bool hasBlkDat = false;
+
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line[line.size() - 1] == '\r') {
+            line.erase(line.size() - 1);
+        }
+        std::string entry = TrimAscii(line);
+        if (entry.empty()) continue;
+
+        while (entry.size() >= 2 && entry[0] == '.' && (entry[1] == '/' || entry[1] == '\\')) {
+            entry.erase(0, 2);
+        }
+        if (entry.empty() || entry == ".") continue;
+
+        if (entry[0] == '/' || entry[0] == '\\' || entry.find(':') != std::string::npos || entry.find("..") != std::string::npos) {
+            errOut = "Rejected unsafe archive path in bootstrap tar. Existing blocks preserved.";
+            return false;
+        }
+        std::string low = ToLowerAscii(entry);
+        if (low.find("wallet.dat") != std::string::npos ||
+            low.find("blockchaincoinx.conf") != std::string::npos ||
+            low.find("phoenix-labels") != std::string::npos) {
+            errOut = "Rejected bootstrap archive containing protected wallet/config filename.";
+            return false;
+        }
+
+        if (low == "txleveldb" || low == "txleveldb/" || low.compare(0, 10, "txleveldb/") == 0 || low.compare(0, 10, "txleveldb\\") == 0) {
+            hasTxLevelDb = true;
+            continue;
+        }
+        if (low.find('/') == std::string::npos && low.find('\\') == std::string::npos &&
+            low.size() >= 7 && low.compare(0, 3, "blk") == 0 && low.compare(low.size() - 4, 4, ".dat") == 0) {
+            hasBlkDat = true;
+            continue;
+        }
+
+        errOut = "Rejected unexpected file in bootstrap archive (" + entry + "). Existing blocks preserved.";
+        return false;
+    }
+
+    if (!hasTxLevelDb || !hasBlkDat) {
+        errOut = "Bootstrap archive is missing txleveldb/ or blk*.dat files. Existing blocks preserved.";
+        return false;
+    }
+    return true;
+}
+
+static bool DeleteOldBlockDataOnly(const boost::filesystem::path& dataDir, std::string& errOut)
+{
+    boost::system::error_code ec;
+    boost::filesystem::path txDir = dataDir / "txleveldb";
+    if (boost::filesystem::exists(txDir, ec)) {
+        boost::filesystem::remove_all(txDir, ec);
+        if (ec) {
+            errOut = "Could not remove old txleveldb directory (" + ec.message() + ").";
+            return false;
+        }
+    }
+
+    boost::filesystem::directory_iterator endIt;
+    for (boost::filesystem::directory_iterator it(dataDir, ec); !ec && it != endIt; ++it) {
+        boost::system::error_code fEc;
+        if (!boost::filesystem::is_regular_file(it->path(), fEc) || fEc) continue;
+        std::string name = ToLowerAscii(it->path().filename().string());
+        if (name.size() >= 7 && name.compare(0, 3, "blk") == 0 && name.compare(name.size() - 4, 4, ".dat") == 0) {
+            boost::filesystem::remove(it->path(), fEc);
+            if (fEc) {
+                errOut = "Could not remove old block file " + name + " (" + fEc.message() + ").";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void LaunchFreshPhoenixInstance(const std::string& exePath, const boost::filesystem::path& dataDir, int port)
+{
+    if (exePath.empty()) return;
+
+    boost::filesystem::path exeParent = boost::filesystem::path(exePath).parent_path();
+    boost::filesystem::path defaultPortableDir = exeParent / "xccx-phoenix";
+    bool useExplicitDataDir = (ToLowerAscii(dataDir.string()) != ToLowerAscii(defaultPortableDir.string()));
+
+    std::ostringstream portArg;
+    portArg << "-phoenixport=" << port;
+
+#ifdef WIN32
+    std::ostringstream cmd;
+    cmd << QuoteWinArg(exePath) << " " << portArg.str();
+    if (useExplicitDataDir) {
+        cmd << " " << QuoteWinArg("-datadir=" + dataDir.string());
+    }
+    std::string cmdStr = cmd.str();
+    std::vector<char> cmdBuf(cmdStr.begin(), cmdStr.end());
+    cmdBuf.push_back('\0');
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    std::memset(&si, 0, sizeof(si));
+    std::memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (CreateProcessA(exePath.c_str(), &cmdBuf[0], NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+#else
+    std::string dataArg = "-datadir=" + dataDir.string();
+    std::string pArg = portArg.str();
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>(exePath.c_str()));
+        argv.push_back(const_cast<char*>(pArg.c_str()));
+        if (useExplicitDataDir) {
+            argv.push_back(const_cast<char*>(dataArg.c_str()));
+        }
+        argv.push_back(NULL);
+        execv(exePath.c_str(), &argv[0]);
+        _exit(127);
+    }
+#endif
+}
+
+static bool SpawnBootstrapResyncWorker(
+    const std::string& dataDir,
+    const std::string& mode,
+    const std::string& url,
+    int port,
+    std::string& errOut)
+{
+    std::string exePath = GetSelfExecutablePath();
+    if (exePath.empty()) {
+        errOut = "Could not locate blockchaincoinx executable path for restart worker.";
+        return false;
+    }
+
+    std::ostringstream pidArg, portArg;
+#ifdef WIN32
+    pidArg << "-phoenixbootstrapworker=" << static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    pidArg << "-phoenixbootstrapworker=" << static_cast<long>(getpid());
+#endif
+    portArg << "-phoenixbootstrapport=" << port;
+
+    std::string dirArg = "-phoenixbootstrapdir=" + dataDir;
+    std::string modeArg = "-phoenixbootstrapmode=" + mode;
+    std::string urlArg = "-phoenixbootstrapurl=" + url;
+
+#ifdef WIN32
+    std::ostringstream cmd;
+    cmd << QuoteWinArg(exePath)
+        << " " << QuoteWinArg(pidArg.str())
+        << " " << QuoteWinArg(dirArg)
+        << " " << QuoteWinArg(modeArg)
+        << " " << QuoteWinArg(portArg.str());
+    if (!url.empty()) {
+        cmd << " " << QuoteWinArg(urlArg);
+    }
+    std::string cmdStr = cmd.str();
+    std::vector<char> cmdBuf(cmdStr.begin(), cmdStr.end());
+    cmdBuf.push_back('\0');
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    std::memset(&si, 0, sizeof(si));
+    std::memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (!CreateProcessA(
+            exePath.c_str(),
+            &cmdBuf[0],
+            NULL, NULL, FALSE,
+            DETACHED_PROCESS | CREATE_NO_WINDOW,
+            NULL, NULL,
+            &si, &pi)) {
+        errOut = "Failed to spawn bootstrap resync worker process.";
+        return false;
+    }
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return true;
+#else
+    pid_t pid = fork();
+    if (pid < 0) {
+        errOut = "Failed to fork bootstrap resync worker process.";
+        return false;
+    }
+    if (pid == 0) {
+        setsid();
+        std::string pStr = pidArg.str();
+        std::string poStr = portArg.str();
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>(exePath.c_str()));
+        argv.push_back(const_cast<char*>(pStr.c_str()));
+        argv.push_back(const_cast<char*>(dirArg.c_str()));
+        argv.push_back(const_cast<char*>(modeArg.c_str()));
+        argv.push_back(const_cast<char*>(poStr.c_str()));
+        if (!url.empty()) {
+            argv.push_back(const_cast<char*>(urlArg.c_str()));
+        }
+        argv.push_back(NULL);
+        execv(exePath.c_str(), &argv[0]);
+        _exit(127);
+    }
+    return true;
+#endif
+}
+
+static void RunPhoenixBootstrapWorker()
+{
+#ifdef WIN32
+    WSADATA wsadata;
+    WSAStartup(MAKEWORD(2, 2), &wsadata);
+#endif
+
+    std::string pidStr = GetArg("-phoenixbootstrapworker", "");
+    std::string dataDirStr = GetArg("-phoenixbootstrapdir", "");
+    std::string mode = ToLowerAscii(GetArg("-phoenixbootstrapmode", "bootstrap"));
+    std::string url = GetArg("-phoenixbootstrapurl", "");
+    int port = static_cast<int>(GetArg("-phoenixbootstrapport", 33180));
+    if (port < 1024 || port > 65000) port = 33180;
+
+    if (dataDirStr.empty()) {
+        return;
+    }
+    boost::filesystem::path dataDir(dataDirStr);
+    std::string exePath = GetSelfExecutablePath();
+
+    g_nWorkerPort = port;
+    g_fWorkerHttpStop = false;
+    WriteBootstrapStatusFile(dataDir, "downloading", 0.0, -1, -1, -1, "Waiting for XCCX daemon to flush wallet.dat and stop cleanly...");
+
+    // 1. Wait cleanly for parent daemon exit (NEVER force-kill!)
+    long parentPid = std::strtol(pidStr.c_str(), NULL, 10);
+    bool parentExited = true;
+    if (parentPid > 0) {
+#ifdef WIN32
+        HANDLE hParent = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(parentPid));
+        if (hParent) {
+            DWORD waitRes = WaitForSingleObject(hParent, 120000);
+            CloseHandle(hParent);
+            parentExited = (waitRes == WAIT_OBJECT_0);
+        }
+#else
+        parentExited = false;
+        for (int i = 0; i < 240; ++i) {
+            if (kill(static_cast<pid_t>(parentPid), 0) != 0) {
+                parentExited = true;
+                break;
+            }
+            SleepMs(500);
+        }
+#endif
+    }
+
+    if (!parentExited) {
+        WriteBootstrapStatusFile(dataDir, "error", -1.0, -1, -1, -1, "Timed out waiting for daemon to exit cleanly. Existing block data was preserved.");
+        return;
+    }
+
+    // Brief grace pause for OS file handle release on txleveldb/LOCK
+    SleepMs(800);
+
+    // Start tiny status HTTP responder on 127.0.0.1:<port> so the open wallet window renders live progress
+    NewThread(ThreadBootstrapWorkerHttpLoop, NULL);
+    SleepMs(300);
+
+    boost::system::error_code ec;
+    boost::filesystem::path partPath = dataDir / ".bootstrap.tar.gz.part";
+    boost::filesystem::path shaPath = dataDir / ".bootstrap.sha256.part";
+    boost::filesystem::remove(partPath, ec);
+    boost::filesystem::remove(shaPath, ec);
+
+    bool success = false;
+    std::string finalMsg;
+
+    if (mode == "p2p") {
+        WriteBootstrapStatusFile(dataDir, "extracting", 50.0, -1, -1, -1, "Removing old blk*.dat and txleveldb/ (wallet.dat preserved)...");
+        std::string delErr;
+        if (!DeleteOldBlockDataOnly(dataDir, delErr)) {
+            finalMsg = delErr;
+        } else {
+            success = true;
+            finalMsg = "Old block data cleared (wallet.dat preserved). Restarting XCCX for clean P2P resync...";
+        }
+    } else if (!IsValidBootstrapHttpsUrl(url)) {
+        finalMsg = "Invalid bootstrap URL. Existing block data was preserved.";
+    } else {
+#ifdef WIN32
+        std::string curlTool = GetWinSystemToolPath("curl.exe");
+        std::string tarTool = GetWinSystemToolPath("tar.exe");
+#else
+        std::string curlTool = "curl";
+        std::string tarTool = "tar";
+#endif
+        std::string shaUrl = url.substr(0, url.size() - 7) + ".sha256";
+        std::string dummyOut;
+        int exitCode = -1;
+
+        // 2a. Download .sha256 manifest BEFORE touching any existing block files
+        WriteBootstrapStatusFile(dataDir, "downloading", 1.0, -1, -1, -1, "Fetching SHA-256 manifest from bootstrap server...");
+        std::vector<std::string> shaArgs;
+        shaArgs.push_back("-fsSL");
+        shaArgs.push_back("--connect-timeout");
+        shaArgs.push_back("15");
+        shaArgs.push_back("--max-time");
+        shaArgs.push_back("30");
+        shaArgs.push_back("-o");
+        shaArgs.push_back(shaPath.string());
+        shaArgs.push_back(shaUrl);
+
+        std::string expectedHex;
+        bool shaOk = RunToolSync(curlTool, shaArgs, false, dummyOut, exitCode, NULL) && exitCode == 0;
+        if (shaOk) {
+            std::ifstream sifs(shaPath.string().c_str(), std::ios::in | std::ios::binary);
+            std::ostringstream soss;
+            soss << sifs.rdbuf();
+            shaOk = ParseExpectedSha256Hex(soss.str(), expectedHex);
+        }
+
+        if (!shaOk) {
+            finalMsg = "Bootstrap manifest unavailable at " + shaUrl + " (server returned error or 404). Existing block data was preserved.";
+        } else {
+            // 2b. Probe Content-Length via HEAD for accurate % and ETA
+            int64_t expectedBytes = -1;
+            std::vector<std::string> headArgs;
+            headArgs.push_back("-fsSIL");
+            headArgs.push_back("--connect-timeout");
+            headArgs.push_back("15");
+            headArgs.push_back("--max-time");
+            headArgs.push_back("20");
+            headArgs.push_back(url);
+            std::string headOut;
+            int headCode = -1;
+            if (RunToolSync(curlTool, headArgs, true, headOut, headCode, NULL) && headCode == 0) {
+                ParseContentLengthFromHeaders(headOut, expectedBytes);
+            }
+
+            // 2c. Download archive to .bootstrap.tar.gz.part
+            DownloadProgressCtx progCtx;
+            progCtx.dataDir = dataDir;
+            progCtx.partPath = partPath;
+            progCtx.expectedBytes = expectedBytes;
+            progCtx.startedAt = GetTime();
+
+            WriteBootstrapStatusFile(dataDir, "downloading", 2.0, 0, expectedBytes, -1, "Downloading verified bootstrap archive...");
+            std::vector<std::string> dlArgs;
+            dlArgs.push_back("-fsSL");
+            dlArgs.push_back("--connect-timeout");
+            dlArgs.push_back("15");
+            dlArgs.push_back("--speed-limit");
+            dlArgs.push_back("1024");
+            dlArgs.push_back("--speed-time");
+            dlArgs.push_back("30");
+            dlArgs.push_back("-o");
+            dlArgs.push_back(partPath.string());
+            dlArgs.push_back(url);
+
+            if (!RunToolSync(curlTool, dlArgs, false, dummyOut, exitCode, &progCtx) || exitCode != 0) {
+                finalMsg = "Bootstrap download failed or timed out. Existing block data was preserved.";
+            } else {
+                // 2d. Verify SHA-256 BEFORE deleting any existing blocks
+                WriteBootstrapStatusFile(dataDir, "verifying", 0.0, 0, expectedBytes, -1, "Verifying SHA-256 checksum before touching old block data...");
+                std::string actualHex;
+                if (!ComputeFileSha256Hex(partPath, dataDir, actualHex) || actualHex != expectedHex) {
+                    finalMsg = "SHA-256 checksum mismatch! Download discarded; existing block data was preserved.";
+                } else {
+                    // 2e. Inspect tar entries BEFORE deleting old blocks
+                    WriteBootstrapStatusFile(dataDir, "verifying", 98.0, expectedBytes, expectedBytes, -1, "Inspecting archive contents (blocking any non-block paths)...");
+                    std::vector<std::string> listArgs;
+                    listArgs.push_back("-tzf");
+                    listArgs.push_back(partPath.string());
+                    std::string tarListing;
+                    int listCode = -1;
+                    std::string listErr;
+                    if (!RunToolSync(tarTool, listArgs, true, tarListing, listCode, NULL) || listCode != 0) {
+                        finalMsg = "Could not inspect bootstrap tar archive. Existing block data was preserved.";
+                    } else if (!ValidateBootstrapTarListing(tarListing, listErr)) {
+                        finalMsg = listErr;
+                    } else {
+                        // 3. SAFE DELETE of ONLY old blk*.dat & txleveldb/ (wallet.dat & database/ untouched!)
+                        WriteBootstrapStatusFile(dataDir, "extracting", 15.0, -1, -1, -1, "Removing old blk*.dat and txleveldb/ (wallet.dat preserved)...");
+                        std::string delErr;
+                        if (!DeleteOldBlockDataOnly(dataDir, delErr)) {
+                            finalMsg = delErr;
+                        } else {
+                            // 4. Extract verified archive into dataDir
+                            WriteBootstrapStatusFile(dataDir, "extracting", 45.0, -1, -1, -1, "Extracting verified blockchain data into data directory...");
+                            std::vector<std::string> extArgs;
+                            extArgs.push_back("-xzf");
+                            extArgs.push_back(partPath.string());
+                            extArgs.push_back("-C");
+                            extArgs.push_back(dataDir.string());
+                            int extCode = -1;
+                            if (!RunToolSync(tarTool, extArgs, false, dummyOut, extCode, NULL) || extCode != 0) {
+                                finalMsg = "Bootstrap extraction failed (tar error). Daemon will restart and recover via P2P.";
+                            } else {
+                                boost::filesystem::remove(dataDir / "txleveldb" / "LOCK", ec);
+                                success = true;
+                                finalMsg = "Bootstrap resync complete! Restarting XCCX PhoeniX wallet...";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    boost::filesystem::remove(partPath, ec);
+    boost::filesystem::remove(shaPath, ec);
+
+    WriteBootstrapStatusFile(dataDir, success ? "ready" : "error", success ? 100.0 : -1.0, -1, -1, 0, finalMsg);
+    SleepMs(1800);
+    StopWorkerHttpServer();
+
+    // 5. Restart blockchaincoinx.exe cleanly so the wallet comes right back up
+    LaunchFreshPhoenixInstance(exePath, dataDir, port);
 }
 
 } // namespace
@@ -1435,6 +2587,15 @@ boost::filesystem::path GetExecutableDirectory()
 
 bool ConfigurePortableDataDir(bool fDefaultPortable)
 {
+    if (mapArgs.count("-phoenixbootstrapworker")) {
+        RunPhoenixBootstrapWorker();
+#ifdef WIN32
+        ExitProcess(0);
+#else
+        _exit(0);
+#endif
+    }
+
     g_fPortableActive = false;
     if (mapArgs.count("-datadir")) {
         return false;
@@ -1444,7 +2605,7 @@ bool ConfigurePortableDataDir(bool fDefaultPortable)
     }
 
     boost::filesystem::path exeDir = GetExecutableDirectory();
-    boost::filesystem::path targetDir = exeDir / "data";
+    boost::filesystem::path targetDir = exeDir / "xccx-phoenix";
     bool isPortable = true;
 #ifdef WIN32
     std::string resolvedDirStr;
@@ -1491,8 +2652,18 @@ bool StartPhoenixUI()
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) continue;
 
+#ifdef WIN32
+        // On Windows, SO_REUSEADDR allows two processes to bind the exact same
+        // listening port, causing connections to route to an older background process.
+        // Use SO_EXCLUSIVEADDRUSE so bind() fails cleanly and advances to the next port.
+#ifdef SO_EXCLUSIVEADDRUSE
+        int exclusive = 1;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+#endif
+#else
         int reuse = 1;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
 
         struct sockaddr_in addr;
         std::memset(&addr, 0, sizeof(addr));

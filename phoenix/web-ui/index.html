@@ -49,6 +49,10 @@
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
           <span>Node</span>
         </button>
+        <button type="button" class="nav-item" data-view="console">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          <span>Console</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -561,6 +565,65 @@
               </div>
             </div>
           </div>
+
+          <div class="panel resync-panel">
+            <div class="panel-header wrap-header">
+              <div>
+                <h2>Blockchain Data &amp; Bootstrap Resync</h2>
+                <div class="meta-text">Cleanly stop daemon, download SHA-256 verified blocks from WebWaL, remove old blk*.dat &amp; txleveldb/, and restart automatically.</div>
+              </div>
+              <button type="button" class="btn btn-secondary" id="btn-open-bootstrap-resync">Bootstrap Resync</button>
+            </div>
+            <div class="resync-summary-row">
+              <div class="resync-summary-copy">
+                <p>
+                  <strong>Protected files:</strong> <code>wallet.dat</code>, <code>phoenix-labels.json</code>, <code>blockchaincoinx.conf</code>, and <code>smsgDB/</code> are never deleted or overwritten. Old block data is only removed after the daemon flushes cleanly and the bootstrap archive passes SHA-256 verification.
+                </p>
+                <div class="field-hint" id="nd-bootstrap-last-status" hidden></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW: CONSOLE -->
+        <section class="view" id="view-console" hidden>
+          <div class="panel console-panel">
+            <div class="panel-header wrap-header">
+              <div>
+                <h2>RPC Debug Console</h2>
+                <div class="meta-text">Execute XCCX RPC commands directly against the local daemon · Unlock wallet first for private-key commands &amp; click Clear when finished</div>
+              </div>
+              <div class="console-quick-bar">
+                <button type="button" class="btn btn-secondary btn-sm mono" data-console-cmd="getinfo">getinfo</button>
+                <button type="button" class="btn btn-secondary btn-sm mono" data-console-cmd="getstakinginfo">getstakinginfo</button>
+                <button type="button" class="btn btn-secondary btn-sm mono" data-console-cmd="getpeerinfo">getpeerinfo</button>
+                <button type="button" class="btn btn-secondary btn-sm mono" data-console-cmd="getblockcount">getblockcount</button>
+                <button type="button" class="btn btn-secondary btn-sm mono" data-console-cmd="getdifficulty">getdifficulty</button>
+                <button type="button" class="btn btn-secondary btn-sm mono" data-console-cmd="help">help</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-console-clear">Clear</button>
+              </div>
+            </div>
+
+            <div class="console-output mono" id="console-output" role="log" aria-live="polite" aria-label="RPC console output"></div>
+
+            <div class="console-input-bar" role="group" aria-label="RPC command input">
+              <span class="console-prompt mono" aria-hidden="true">&gt;</span>
+              <input
+                type="text"
+                id="console-input"
+                class="input mono console-input"
+                placeholder="Enter RPC command (e.g. getinfo, getblockhash 2000002, validateaddress X..., help, clear)"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
+              />
+              <button type="button" class="btn btn-primary" id="btn-console-run">Run</button>
+            </div>
+          </div>
         </section>
       </main>
     </div>
@@ -573,10 +636,10 @@
         <h3 id="modal-unlock-title">Unlock Encrypted Wallet</h3>
         <button type="button" class="icon-btn" data-close-modal="modal-unlock" aria-label="Close">×</button>
       </div>
-      <form class="form-stack" id="form-unlock">
+      <div class="form-stack" id="form-unlock" role="group">
         <div class="field">
           <label for="unlock-passphrase">Wallet Passphrase</label>
-          <input type="password" id="unlock-passphrase" class="input" autocomplete="off" required />
+          <input type="text" id="unlock-passphrase" class="input secret-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" required />
         </div>
         <div class="field">
           <label for="unlock-timeout">Unlock Duration (seconds)</label>
@@ -587,10 +650,10 @@
           <span>Unlock for staking only (prevents spending)</span>
         </label>
         <div class="form-actions">
-          <button type="submit" class="btn btn-primary">Unlock Wallet</button>
+          <button type="button" class="btn btn-primary" id="btn-unlock-submit">Unlock Wallet</button>
           <button type="button" class="btn btn-secondary" data-close-modal="modal-unlock">Cancel</button>
         </div>
-      </form>
+      </div>
     </div>
   </div>
 
@@ -613,11 +676,11 @@
           </ul>
         </div>
 
-        <form class="form-stack" id="form-encrypt-wallet" novalidate>
+        <div class="form-stack" id="form-encrypt-wallet" role="group">
           <div class="field">
             <label for="encrypt-passphrase">New Wallet Passphrase (min. 8 characters)</label>
             <div class="input-row">
-              <input type="password" id="encrypt-passphrase" class="input" minlength="8" maxlength="256" autocomplete="new-password" placeholder="Use a long, unique passphrase" required />
+              <input type="text" id="encrypt-passphrase" class="input secret-input" minlength="8" maxlength="256" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" placeholder="Use a long, unique passphrase" required />
               <button type="button" class="btn btn-secondary" id="btn-toggle-encrypt-vis">Show</button>
             </div>
             <div class="strength-meter" aria-live="polite">
@@ -633,7 +696,7 @@
 
           <div class="field">
             <label for="encrypt-passphrase-confirm">Confirm Wallet Passphrase</label>
-            <input type="password" id="encrypt-passphrase-confirm" class="input" minlength="8" maxlength="256" autocomplete="new-password" placeholder="Re-enter passphrase to verify" required />
+            <input type="text" id="encrypt-passphrase-confirm" class="input secret-input" minlength="8" maxlength="256" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" placeholder="Re-enter passphrase to verify" required />
             <div class="field-hint" id="encrypt-match-hint">Passphrases must match exactly.</div>
           </div>
 
@@ -643,10 +706,10 @@
           </label>
 
           <div class="form-actions">
-            <button type="submit" class="btn btn-primary" id="btn-encrypt-submit" disabled>Encrypt wallet.dat &amp; Stop Daemon</button>
+            <button type="button" class="btn btn-primary" id="btn-encrypt-submit" disabled>Encrypt wallet.dat &amp; Stop Daemon</button>
             <button type="button" class="btn btn-secondary" id="btn-encrypt-later">Remind Me Later</button>
           </div>
-        </form>
+        </div>
       </div>
 
       <div class="prose-stack" id="encrypt-success-step" hidden>
@@ -728,6 +791,104 @@
         <div class="form-actions">
           <button type="button" class="btn btn-danger" id="btn-confirm-shutdown">Shut Down Safely</button>
           <button type="button" class="btn btn-secondary" data-close-modal="modal-shutdown">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: BOOTSTRAP RESYNC -->
+  <div class="modal-backdrop" id="modal-bootstrap-resync" hidden>
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="modal-resync-title">
+      <div class="modal-header">
+        <h3 id="modal-resync-title">Bootstrap Resync</h3>
+        <button type="button" class="icon-btn" id="btn-resync-close-x" data-close-modal="modal-bootstrap-resync" aria-label="Close">×</button>
+      </div>
+
+      <div id="resync-config-step" class="form-stack">
+        <div class="encrypt-intro">
+          <p>
+            PhoeniX will cleanly stop <code>blockchaincoinx</code>, verify and extract fresh block data, delete old <code>blk*.dat</code> &amp; <code>txleveldb/</code>, and automatically restart the wallet.
+          </p>
+          <ul class="encrypt-rules">
+            <li><strong>Wallet always preserved:</strong> <code>wallet.dat</code>, BDB <code>database/</code>, labels, and config are never touched.</li>
+            <li><strong>Verify before delete:</strong> If the download or SHA-256 check fails, your existing blocks are kept intact and the wallet restarts normally.</li>
+          </ul>
+        </div>
+
+        <div class="field">
+          <label>Bootstrap Source</label>
+          <div class="resync-options" role="radiogroup" aria-label="Bootstrap source">
+            <label class="resync-option-card">
+              <input type="radio" name="resync-source" value="core" checked />
+              <div class="resync-option-body">
+                <strong>WebWaL Core Full Bootstrap</strong>
+                <span class="mono">https://139.180.174.204/bootstrap/xccx-core-latest.tar.gz</span>
+                <span class="resync-option-note">Full archival node snapshot (safe-aborts without deleting blocks if not yet published).</span>
+              </div>
+            </label>
+            <label class="resync-option-card">
+              <input type="radio" name="resync-source" value="lite" />
+              <div class="resync-option-body">
+                <strong>WebWaL Fast Snapshot (Live Now)</strong>
+                <span class="mono">https://139.180.174.204/bootstrap/xccx-lite-latest.tar.gz</span>
+                <span class="resync-option-note">Live SHA-256 verified snapshot on WebWaL (~498 MB) for fast catch-up testing.</span>
+              </div>
+            </label>
+            <label class="resync-option-card">
+              <input type="radio" name="resync-source" value="p2p" />
+              <div class="resync-option-body">
+                <strong>Pure P2P Fresh Resync (No Download)</strong>
+                <span class="resync-option-note">Deletes only old blk*.dat &amp; txleveldb/ and resyncs from genesis over P2P seeds.</span>
+              </div>
+            </label>
+            <label class="resync-option-card">
+              <input type="radio" name="resync-source" value="custom" />
+              <div class="resync-option-body">
+                <strong>Custom HTTPS Bootstrap URL</strong>
+                <span class="resync-option-note">Provide your own HTTPS .tar.gz URL with a matching .sha256 file.</span>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="field" id="resync-custom-url-wrap" hidden>
+          <label for="resync-custom-url">Custom HTTPS Archive URL (.tar.gz)</label>
+          <input type="url" id="resync-custom-url" class="input mono" placeholder="https://example.com/bootstrap/xccx-core-latest.tar.gz" autocomplete="off" spellcheck="false" />
+          <div class="field-hint">Must use HTTPS, end in <code>.tar.gz</code>, and have a sibling <code>.sha256</code> checksum file.</div>
+        </div>
+
+        <label class="checkbox-label">
+          <input type="checkbox" id="resync-ack" />
+          <span>Cleanly stop the daemon, replace old block data (keeping wallet.dat intact), and restart PhoeniX automatically.</span>
+        </label>
+
+        <div class="form-actions">
+          <button type="button" class="btn btn-primary" id="btn-resync-submit" disabled>Start Bootstrap Resync</button>
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-bootstrap-resync">Cancel</button>
+        </div>
+      </div>
+
+      <div id="resync-progress-step" class="prose-stack" hidden>
+        <div class="resync-progress-box">
+          <div class="sync-header">
+            <div class="sync-title-wrap">
+              <strong id="resync-progress-phase">Stopping Daemon Cleanly…</strong>
+              <span class="sync-detail" id="resync-progress-msg">Flushing wallet.dat and LevelDB before replacing block data. Do not unplug your USB drive.</span>
+            </div>
+            <div class="sync-metrics-right">
+              <div class="sync-percent mono tabular" id="resync-progress-pct">0%</div>
+              <div class="sync-eta mono tabular" id="resync-progress-eta">Preparing…</div>
+            </div>
+          </div>
+          <div class="sync-bar-track" id="resync-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="sync-bar-fill is-animated" id="resync-progress-fill"></div>
+          </div>
+        </div>
+        <div class="field-hint" id="resync-progress-foot">
+          Do not close or unplug your USB drive while bootstrap resync is active. PhoeniX will open a fresh wallet window automatically once the daemon restarts.
+        </div>
+        <div class="form-actions" id="resync-done-actions" hidden>
+          <button type="button" class="btn btn-primary" id="btn-resync-done">Close</button>
         </div>
       </div>
     </div>

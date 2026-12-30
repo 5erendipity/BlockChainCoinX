@@ -18,7 +18,7 @@ typedef std::string (*PhoenixIssueUrlFn)(void);
  *    already exists, or when in a normal dedicated folder (including USB SSDs).
  *  - Guards against running loose from Desktop, Downloads, Temp, or OneDrive-synced
  *    folders: offers to exit cleanly so the user can move blockchaincoinx.exe to an
- *    encrypted USB drive, or safely store data in %LOCALAPPDATA%\BlockChainCoinX-PhoeniX
+ *    encrypted USB drive, or safely store data in %LOCALAPPDATA%\xccx-phoenix
  *    (outside OneDrive and isolated from %APPDATA%\blockchaincoinx).
  *
  * Returns false if the user chose to exit cleanly to relocate the executable.

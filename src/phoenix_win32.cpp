@@ -6,7 +6,7 @@
 // - Zero WebView2, zero COM, zero external DLLs (pure kernel32 + user32 + shell32, _WIN32_WINNT=0x0501 safe).
 // - Protects everyday users who launch blockchaincoinx.exe loose from Desktop, Downloads,
 //   Temp (ZIP preview), or OneDrive-synced folders while keeping USB drives & dedicated
-//   folders zero-prompt portable (./data).
+//   folders zero-prompt portable (./xccx-phoenix).
 // - Single-instance detection per datadir: double-clicking blockchaincoinx.exe while running
 //   reopens the browser tab cleanly instead of colliding on txleveldb/LOCK.
 // - Opens the host OS default browser immediately on launch.
@@ -98,7 +98,7 @@ static bool EndsWithPathSegment(const std::string& normLower, const char* suffix
 
 static bool IsHazardousDesktopOrSyncPath(const std::string& exeDir)
 {
-    // If on a removable USB drive, always allow portable ./data without prompting
+    // If on a removable USB drive, always allow portable ./xccx-phoenix without prompting
     if (exeDir.size() >= 2 && exeDir[1] == ':') {
         char root[4] = { exeDir[0], ':', '\\', '\0' };
         UINT driveType = GetDriveTypeA(root);
@@ -139,7 +139,7 @@ static std::string GetSafeLocalAppDataFallbackDir()
     if (!base.empty() && base[base.size() - 1] != '\\' && base[base.size() - 1] != '/') {
         base.push_back('\\');
     }
-    return base + "BlockChainCoinX-PhoeniX";
+    return base + "xccx-phoenix";
 }
 
 // Deterministic 64-bit FNV-1a hash of normalized dataDir so each USB folder has
@@ -353,9 +353,9 @@ bool ResolvePhoenixWindowsDataDir(
     if (!portableDir.empty() && portableDir[portableDir.size() - 1] != '\\' && portableDir[portableDir.size() - 1] != '/') {
         portableDir.push_back('\\');
     }
-    portableDir += "data";
+    portableDir += "xccx-phoenix";
 
-    // 1. If ./data already exists beside the .exe, or location is safe (USB drive / dedicated folder), use portable ./data
+    // 1. If ./xccx-phoenix already exists beside the .exe, or location is safe (USB drive / dedicated folder), use portable ./xccx-phoenix
     if (DirExistsA(portableDir) || !IsHazardousDesktopOrSyncPath(exeDir)) {
         outDataDir = portableDir;
         outIsPortable = true;
@@ -372,12 +372,18 @@ bool ResolvePhoenixWindowsDataDir(
 
     // 3. First run loose from Desktop / Downloads / Temp / OneDrive: warn and let user choose
     const wchar_t* msg =
-        L"PhoeniX was launched from Desktop, Downloads, Temp, or a OneDrive-synced folder.\n\n"
-        L"Storing a live blockchain database inside OneDrive or Downloads can cause sync locks or accidental deletion of wallet.dat.\n\n"
-        L"For portable USB hardware-wallet mode (recommended):\n"
-        L"  Click NO to exit, move blockchaincoinx.exe onto an encrypted USB drive (or a folder like C:\\PhoeniX\\), and run it there.\n\n"
+        L"PhoeniX was launched from Desktop, Downloads, Temp,\n"
+        L"or a OneDrive-synced folder.\n\n"
+        L"Storing a live blockchain database inside OneDrive or\n"
+        L"Downloads can cause sync locks or accidental deletion\n"
+        L"of wallet.dat.\n\n"
+        L"For portable USB mode (recommended):\n"
+        L"  Click NO to exit, move blockchaincoinx.exe onto an\n"
+        L"  encrypted USB drive (or a folder like C:\\PhoeniX\\),\n"
+        L"  and run it there.\n\n"
         L"To run on this PC right now instead:\n"
-        L"  Click YES to safely store wallet data in Local AppData (outside OneDrive and Downloads).";
+        L"  Click YES to safely store wallet data in Local AppData\n"
+        L"  (outside OneDrive and Downloads).";
 
     int choice = MessageBoxW(
         NULL,

@@ -17,6 +17,7 @@
     staking: 'Staking & UTXOs',
     shadowsend: 'ShadowSend',
     node: 'Node',
+    console: 'Console',
   };
 
   const state = {
@@ -364,6 +365,12 @@
     if (viewName === 'shadowsend' && state.connected) {
       refreshSmsg();
     }
+    if (viewName === 'console') {
+      window.setTimeout(() => {
+        const inp = $('console-input');
+        if (inp) inp.focus();
+      }, 25);
+    }
   }
 
   function openModal(id) {
@@ -553,17 +560,41 @@
   }
 
   /* ---- First-Run Wallet Encryption & Staking Unlock ---- */
+  const SUPPORTS_TEXT_SECURITY =
+    typeof window !== 'undefined' &&
+    window.CSS &&
+    typeof window.CSS.supports === 'function' &&
+    window.CSS.supports('-webkit-text-security', 'disc');
+
+  function setSecretMasked(inputEl, masked) {
+    if (!inputEl) return;
+    if (SUPPORTS_TEXT_SECURITY) {
+      inputEl.type = 'text';
+      inputEl.classList.toggle('secret-revealed', !masked);
+    } else {
+      inputEl.type = masked ? 'password' : 'text';
+    }
+  }
+
+  function isSecretMasked(inputEl) {
+    if (!inputEl) return true;
+    if (SUPPORTS_TEXT_SECURITY) {
+      return !inputEl.classList.contains('secret-revealed');
+    }
+    return inputEl.type === 'password';
+  }
+
   function clearEncryptInputs() {
     const p1 = $('encrypt-passphrase');
     const p2 = $('encrypt-passphrase-confirm');
     const ack = $('encrypt-ack');
     if (p1) {
       p1.value = '';
-      p1.type = 'password';
+      setSecretMasked(p1, true);
     }
     if (p2) {
       p2.value = '';
-      p2.type = 'password';
+      setSecretMasked(p2, true);
     }
     if (ack) ack.checked = false;
     const visBtn = $('btn-toggle-encrypt-vis');
@@ -636,7 +667,11 @@
   }
 
   function openStakingUnlockModal() {
-    if ($('unlock-passphrase')) $('unlock-passphrase').value = '';
+    const up = $('unlock-passphrase');
+    if (up) {
+      up.value = '';
+      setSecretMasked(up, true);
+    }
     if ($('unlock-staking-only')) $('unlock-staking-only').checked = true;
     if ($('unlock-timeout')) $('unlock-timeout').value = '31536000';
     openModal('modal-unlock');
@@ -757,7 +792,7 @@
           bytesDone: null,
           bytesTotal: null,
           etaSec: Math.max(4, Math.round((100 - pct) * 0.4)),
-          message: 'Extracting blk0001.dat & txleveldb into ./data (existing wallet.dat untouched)',
+          message: 'Extracting blk0001.dat & txleveldb into ./xccx-phoenix (existing wallet.dat untouched)',
         };
       }
       state.meta.bootstrapStatus = boot;
@@ -1484,7 +1519,7 @@
 
     const modeParts = [];
     modeParts.push(state.meta.embedded ? 'Embedded Daemon UI (Single Executable)' : 'Local Loopback Bridge');
-    if (state.meta.portable) modeParts.push('Portable USB ./data');
+    if (state.meta.portable) modeParts.push('Portable USB ./xccx-phoenix');
     $('nd-session-mode').textContent = modeParts.join(' · ');
 
     $('nd-peer-count').textContent = `${state.peers.length} peers`;
@@ -1507,6 +1542,19 @@
       tr.appendChild(el('td', '', p.inbound ? 'Inbound' : 'Outbound'));
       tbody.appendChild(tr);
     });
+
+    const lastEl = $('nd-bootstrap-last-status');
+    if (lastEl) {
+      const bs = state.meta && state.meta.bootstrapStatus;
+      if (bs && bs.message) {
+        lastEl.hidden = false;
+        const prefix = bs.phase === 'error' ? 'Last bootstrap notice: ' : 'Last bootstrap status: ';
+        lastEl.textContent = prefix + bs.message;
+        lastEl.className = bs.phase === 'error' ? 'field-hint status-caution' : 'field-hint status-ok';
+      } else {
+        lastEl.hidden = true;
+      }
+    }
   }
 
   /* ---- Event Wiring ---- */
@@ -1558,9 +1606,9 @@
     $('btn-toggle-encrypt-vis').addEventListener('click', () => {
       const p1 = $('encrypt-passphrase');
       const p2 = $('encrypt-passphrase-confirm');
-      const show = p1.type === 'password';
-      p1.type = show ? 'text' : 'password';
-      p2.type = show ? 'text' : 'password';
+      const show = isSecretMasked(p1);
+      setSecretMasked(p1, !show);
+      setSecretMasked(p2, !show);
       $('btn-toggle-encrypt-vis').textContent = show ? 'Hide' : 'Show';
     });
 
@@ -1568,8 +1616,7 @@
     $('encrypt-passphrase-confirm').addEventListener('input', updateEncryptFormState);
     $('encrypt-ack').addEventListener('change', updateEncryptFormState);
 
-    $('form-encrypt-wallet').addEventListener('submit', async (e) => {
-      e.preventDefault();
+    const submitEncryptWallet = async () => {
       const pass1 = $('encrypt-passphrase').value;
       const pass2 = $('encrypt-passphrase-confirm').value;
       const ack = $('encrypt-ack').checked;
@@ -1628,6 +1675,19 @@
         submitBtn.textContent = 'Encrypt wallet.dat & Stop Daemon';
         updateEncryptFormState();
       }
+    };
+
+    $('btn-encrypt-submit').addEventListener('click', submitEncryptWallet);
+    ['encrypt-passphrase', 'encrypt-passphrase-confirm'].forEach((id) => {
+      const el = $(id);
+      if (el) {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !$('btn-encrypt-submit').disabled) {
+            e.preventDefault();
+            submitEncryptWallet();
+          }
+        });
+      }
     });
 
     // Safe USB Shutdown
@@ -1658,6 +1718,463 @@
         showToast(err instanceof Error ? err.message : 'Shutdown request failed.', 'err');
       }
     });
+
+    // Bootstrap Resync (Node tab)
+    const BOOTSTRAP_URLS = {
+      core: 'https://139.180.174.204/bootstrap/xccx-core-latest.tar.gz',
+      lite: 'https://139.180.174.204/bootstrap/xccx-lite-latest.tar.gz',
+    };
+    let resyncPollTimer = null;
+
+    function getSelectedResyncSource() {
+      const checked = document.querySelector('input[name="resync-source"]:checked');
+      return checked ? checked.value : 'core';
+    }
+
+    function updateResyncFormState() {
+      const src = getSelectedResyncSource();
+      const customWrap = $('resync-custom-url-wrap');
+      if (customWrap) customWrap.hidden = src !== 'custom';
+
+      const ack = $('resync-ack') ? $('resync-ack').checked : false;
+      let urlValid = true;
+      if (src === 'custom') {
+        const val = ($('resync-custom-url') ? $('resync-custom-url').value : '').trim();
+        urlValid = /^https:\/\/[A-Za-z0-9._~:/?%+-]+\.tar\.gz$/i.test(val);
+      }
+      if ($('btn-resync-submit')) {
+        $('btn-resync-submit').disabled = !(ack && urlValid);
+      }
+    }
+
+    function setResyncProgressUI(phase, pct, msg, etaText, isDone, isError) {
+      const phaseLabels = {
+        stopping: 'Stopping Daemon Cleanly…',
+        downloading: 'Downloading Verified Bootstrap…',
+        verifying: 'Verifying SHA-256 Integrity…',
+        extracting: 'Replacing Old Blocks & Extracting…',
+        ready: 'Bootstrap Resync Complete',
+        error: 'Bootstrap Resync Aborted Safely',
+      };
+      $('resync-progress-phase').textContent = phaseLabels[phase] || 'Bootstrap Resync Active…';
+      $('resync-progress-msg').textContent = msg || 'Working…';
+      const clamped = typeof pct === 'number' && Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : null;
+      $('resync-progress-pct').textContent = clamped !== null ? `${Math.round(clamped)}%` : '…';
+      $('resync-progress-eta').textContent = etaText || (isDone ? 'Done' : 'In progress');
+      const track = $('resync-progress-track');
+      const fill = $('resync-progress-fill');
+      if (track && fill) {
+        if (clamped === null) {
+          fill.classList.add('is-indeterminate');
+          fill.classList.remove('is-done');
+          fill.style.width = '';
+        } else {
+          fill.classList.remove('is-indeterminate');
+          fill.classList.toggle('is-done', !!isDone && !isError);
+          fill.style.width = `${clamped.toFixed(1)}%`;
+          track.setAttribute('aria-valuenow', clamped.toFixed(0));
+        }
+      }
+      if ($('resync-done-actions')) {
+        $('resync-done-actions').hidden = !isDone;
+      }
+      if ($('btn-resync-close-x')) {
+        $('btn-resync-close-x').hidden = !isDone;
+      }
+      if ($('resync-progress-foot')) {
+        $('resync-progress-foot').textContent = isError
+          ? 'Your existing block data and wallet.dat were preserved untouched. PhoeniX is restarting automatically.'
+          : isDone
+            ? 'PhoeniX is launching a fresh wallet window with the updated blockchain data. You may close this window.'
+            : 'Do not close or unplug your USB drive while bootstrap resync is active. PhoeniX will open a fresh wallet window automatically once the daemon restarts.';
+      }
+    }
+
+    function openBootstrapResyncModal() {
+      if (resyncPollTimer) {
+        window.clearInterval(resyncPollTimer);
+        resyncPollTimer = null;
+      }
+      const coreRadio = document.querySelector('input[name="resync-source"][value="core"]');
+      if (coreRadio) coreRadio.checked = true;
+      if ($('resync-custom-url')) $('resync-custom-url').value = '';
+      if ($('resync-ack')) $('resync-ack').checked = false;
+      $('resync-config-step').hidden = false;
+      $('resync-progress-step').hidden = true;
+      if ($('btn-resync-close-x')) $('btn-resync-close-x').hidden = false;
+      updateResyncFormState();
+      openModal('modal-bootstrap-resync');
+    }
+
+    if ($('btn-open-bootstrap-resync')) {
+      $('btn-open-bootstrap-resync').addEventListener('click', openBootstrapResyncModal);
+    }
+    document.querySelectorAll('input[name="resync-source"]').forEach((r) => {
+      r.addEventListener('change', updateResyncFormState);
+    });
+    if ($('resync-custom-url')) {
+      $('resync-custom-url').addEventListener('input', updateResyncFormState);
+    }
+    if ($('resync-ack')) {
+      $('resync-ack').addEventListener('change', updateResyncFormState);
+    }
+    if ($('btn-resync-done')) {
+      $('btn-resync-done').addEventListener('click', () => {
+        if (resyncPollTimer) {
+          window.clearInterval(resyncPollTimer);
+          resyncPollTimer = null;
+        }
+        closeModal('modal-bootstrap-resync');
+      });
+    }
+
+    if ($('btn-resync-submit')) {
+      $('btn-resync-submit').addEventListener('click', async () => {
+        const src = getSelectedResyncSource();
+        const mode = src === 'p2p' ? 'p2p' : 'bootstrap';
+        let url = '';
+        if (mode === 'bootstrap') {
+          url = src === 'custom' ? $('resync-custom-url').value.trim() : BOOTSTRAP_URLS[src] || BOOTSTRAP_URLS.core;
+        }
+
+        $('resync-config-step').hidden = true;
+        $('resync-progress-step').hidden = false;
+        setResyncProgressUI(
+          'stopping',
+          2,
+          'Cleanly flushing wallet.dat and stopping XCCX daemon before replacing block data…',
+          'Stopping…',
+          false,
+          false
+        );
+
+        if (state.previewMode) {
+          const steps =
+            mode === 'p2p'
+              ? [
+                  ['extracting', 45, 'Preview: removing old blk*.dat & txleveldb/ (wallet.dat preserved)…', 'Cleaning…', false, false],
+                  ['ready', 100, 'Preview: old block data cleared! Restarting PhoeniX for fresh P2P sync.', 'Complete', true, false],
+                ]
+              : [
+                  ['downloading', 38, 'Preview: downloading verified bootstrap archive (189 MB / 498 MB)…', 'ETA ~18s', false, false],
+                  ['verifying', 82, 'Preview: verifying SHA-256 checksum before touching old blocks…', 'Checking…', false, false],
+                  ['extracting', 94, 'Preview: deleting old blk*.dat & txleveldb/ and extracting verified blocks…', 'Extracting…', false, false],
+                  ['ready', 100, 'Preview: bootstrap resync complete! Restarting PhoeniX wallet.', 'Complete', true, false],
+                ];
+          let idx = 0;
+          resyncPollTimer = window.setInterval(() => {
+            const st = steps[idx++];
+            if (!st) {
+              window.clearInterval(resyncPollTimer);
+              resyncPollTimer = null;
+              return;
+            }
+            setResyncProgressUI(st[0], st[1], st[2], st[3], st[4], st[5]);
+          }, 1100);
+          return;
+        }
+
+        try {
+          await apiPost('/api/node/bootstrap-resync', { confirm: true, mode, url });
+          state.shuttingDown = true;
+          if (state.pollTimer) {
+            window.clearInterval(state.pollTimer);
+            state.pollTimer = null;
+          }
+          $('sidebar-conn-state').textContent = 'Resyncing';
+
+          let missedPolls = 0;
+          resyncPollTimer = window.setInterval(async () => {
+            try {
+              const resp = await fetch('/api/resync-status', {
+                method: 'GET',
+                cache: 'no-store',
+                credentials: 'same-origin',
+              });
+              if (!resp.ok) throw new Error('status');
+              const data = await resp.json();
+              missedPolls = 0;
+              const bs = data && data.bootstrapStatus;
+              if (!bs) return;
+              const etaStr =
+                typeof bs.etaSec === 'number' && bs.etaSec > 0 ? `ETA ${fmtDuration(bs.etaSec)}` : bs.phase === 'ready' ? 'Restarting…' : 'Active';
+              if (bs.phase === 'ready') {
+                setResyncProgressUI('ready', 100, bs.message || 'Bootstrap resync complete! Restarting PhoeniX…', 'Complete', true, false);
+                window.clearInterval(resyncPollTimer);
+                resyncPollTimer = null;
+              } else if (bs.phase === 'error') {
+                setResyncProgressUI('error', 100, bs.message || 'Bootstrap failed; old blocks preserved.', 'Restarting…', true, true);
+                window.clearInterval(resyncPollTimer);
+                resyncPollTimer = null;
+              } else {
+                setResyncProgressUI(bs.phase || 'downloading', bs.percent, bs.message, etaStr, false, false);
+              }
+            } catch (_err) {
+              missedPolls += 1;
+              if (missedPolls >= 3 && missedPolls <= 20) {
+                setResyncProgressUI(
+                  'stopping',
+                  null,
+                  'Waiting for daemon shutdown & bootstrap worker handoff (do not unplug USB)…',
+                  'Handoff…',
+                  false,
+                  false
+                );
+              }
+            }
+          }, 1200);
+        } catch (err) {
+          $('resync-config-step').hidden = false;
+          $('resync-progress-step').hidden = true;
+          if ($('btn-resync-close-x')) $('btn-resync-close-x').hidden = false;
+          showToast(err instanceof Error ? err.message : 'Failed to start bootstrap resync.', 'err');
+        }
+      });
+    }
+
+    // RPC Debug Console tab
+    const consoleHistory = [];
+    let consoleHistIdx = -1;
+
+    function formatConsoleTime() {
+      const d = new Date();
+      return d.toTimeString().slice(0, 8);
+    }
+
+    function appendConsoleEntry(cmdDisplay, outputText, kind) {
+      const out = $('console-output');
+      if (!out) return;
+      const entry = el('div', 'console-entry');
+      if (cmdDisplay) {
+        const cmdLine = el('div', 'console-cmd-line');
+        cmdLine.appendChild(el('span', 'console-time tabular', formatConsoleTime()));
+        cmdLine.appendChild(el('span', '', '>'));
+        cmdLine.appendChild(el('span', 'console-cmd-text', cmdDisplay));
+        entry.appendChild(cmdLine);
+      }
+      const pre = el('pre', `console-result${kind ? ` is-${kind}` : ''}`, outputText);
+      entry.appendChild(pre);
+      out.appendChild(entry);
+      out.scrollTop = out.scrollHeight;
+    }
+
+    function resetConsoleWelcome() {
+      const out = $('console-output');
+      if (!out) return;
+      clearNode(out);
+      appendConsoleEntry(
+        '',
+        'Welcome to the XCCX PhoeniX RPC Console.\nType "help" for available commands, "clear" to clear output, or use Up/Down arrows for history.\nNote: dumpprivkey / importprivkey / dumpwallet / importwallet / backupwallet are enabled — unlock your wallet first if encrypted, and click Clear after exporting keys.',
+        'info'
+      );
+    }
+
+    function parseConsoleCommandLine(raw) {
+      const tokens = [];
+      let cur = '';
+      let quote = null;
+      let wasQuoted = false;
+      let escaped = false;
+      for (let i = 0; i < raw.length; i += 1) {
+        const ch = raw[i];
+        if (escaped) {
+          cur += ch;
+          escaped = false;
+          continue;
+        }
+        if (quote) {
+          if (ch === '\\' && quote === '"') {
+            escaped = true;
+          } else if (ch === quote) {
+            quote = null;
+          } else {
+            cur += ch;
+          }
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          wasQuoted = true;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          if (cur.length > 0 || wasQuoted) {
+            tokens.push({ value: cur, quoted: wasQuoted });
+            cur = '';
+            wasQuoted = false;
+          }
+          continue;
+        }
+        cur += ch;
+      }
+      if (quote) {
+        throw new Error('Unclosed quote in command.');
+      }
+      if (cur.length > 0 || wasQuoted) {
+        tokens.push({ value: cur, quoted: wasQuoted });
+      }
+      if (!tokens.length) return null;
+
+      const method = tokens[0].value.toLowerCase();
+      const params = tokens.slice(1).map((tok) => {
+        if (tok.quoted) return tok.value;
+        const v = tok.value;
+        if (v === 'true') return true;
+        if (v === 'false') return false;
+        if (v === 'null') return null;
+        if (/^-?(0|[1-9]\d*)(\.\d+)?$/.test(v)) return Number(v);
+        if ((v.startsWith('{') && v.endsWith('}')) || (v.startsWith('[') && v.endsWith(']'))) {
+          try {
+            return JSON.parse(v);
+          } catch (_e) {
+            return v;
+          }
+        }
+        return v;
+      });
+      return { method, params };
+    }
+
+    function runPreviewConsoleRpc(method, params) {
+      if (method === 'help') {
+        return [
+          'Available PhoeniX Console RPC commands:',
+          '  getinfo | getstakinginfo | getpeerinfo | getconnectioncount',
+          '  getdifficulty | getcheckpoint | getmininginfo | getnettotals',
+          '  getblockcount | getbestblockhash | getblockhash <height> | getblock <hash>',
+          '  getrawmempool | getrawtransaction <txid> [verbose] | decoderawtransaction <hex>',
+          '  getbalance | listunspent | listtransactions [account] [count] | gettransaction <txid>',
+          '  listreceivedbyaddress | listaddressgroupings | getnewaddress | validateaddress <addr>',
+          '  dumpprivkey <addr> | importprivkey <wif> [label] [rescan] | dumpwallet <file> | importwallet <file> | backupwallet <file>',
+          '  reservebalance [reserve] [amount] | settxfee <amount> | walletpassphrase <pass> <sec> [stakingonly] | walletlock',
+          '  checkwallet | repairwallet | addnode <node> <add|remove|onetry> | getaddednodeinfo',
+          '  signmessage <addr> <msg> | verifymessage <addr> <sig> <msg>',
+          '',
+          'Local console helpers: clear',
+        ].join('\n');
+      }
+      if (method === 'getinfo') return state.info || {};
+      if (method === 'getstakinginfo') return state.staking || {};
+      if (method === 'getpeerinfo') return state.peers || [];
+      if (method === 'getblockcount') return (state.info && state.info.blocks) || 0;
+      if (method === 'getconnectioncount') return (state.info && state.info.connections) || 0;
+      if (method === 'getdifficulty') return (state.info && state.info.difficulty) || {};
+      if (method === 'getbalance') return (state.info && state.info.balance) || 0;
+      if (method === 'listunspent') return state.utxos || [];
+      if (method === 'listtransactions') return state.transactions || [];
+      if (method === 'getbestblockhash') return '000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f';
+      if (method === 'getblockhash') {
+        return `0000000000000000000previewblockhash${String(params[0] ?? 0).padStart(10, '0')}`;
+      }
+      return `Preview mode: "${method}" is wired and will execute live against your local XCCX daemon.`;
+    }
+
+    async function executeConsoleCommand(rawLine) {
+      const trimmed = (rawLine || '').trim();
+      if (!trimmed) return;
+
+      let parsed;
+      try {
+        parsed = parseConsoleCommandLine(trimmed);
+      } catch (err) {
+        appendConsoleEntry(trimmed, err instanceof Error ? err.message : 'Invalid command syntax.', 'error');
+        return;
+      }
+      if (!parsed) return;
+
+      const { method, params } = parsed;
+      const isSensitive = method === 'walletpassphrase' || method === 'importprivkey';
+      const displayCmd = isSensitive ? `${method} ********` : trimmed;
+
+      if (!isSensitive && (consoleHistory.length === 0 || consoleHistory[consoleHistory.length - 1] !== trimmed)) {
+        consoleHistory.push(trimmed);
+        if (consoleHistory.length > 100) consoleHistory.shift();
+      }
+      consoleHistIdx = consoleHistory.length;
+
+      if (method === 'clear' || method === 'cls') {
+        resetConsoleWelcome();
+        return;
+      }
+
+      if (state.previewMode) {
+        const mockRes = runPreviewConsoleRpc(method, params);
+        const text = typeof mockRes === 'string' ? mockRes : JSON.stringify(mockRes, null, 2);
+        appendConsoleEntry(displayCmd, text, '');
+        return;
+      }
+
+      try {
+        const result = await rpc(method, params);
+        const text =
+          result === null || result === undefined
+            ? '(null)'
+            : typeof result === 'string'
+              ? result
+              : JSON.stringify(result, null, 2);
+        appendConsoleEntry(displayCmd, text, '');
+        if (method === 'walletlock' || method === 'walletpassphrase' || method === 'reservebalance' || method === 'sendtoaddress') {
+          refreshAll();
+        }
+      } catch (err) {
+        appendConsoleEntry(displayCmd, err instanceof Error ? err.message : 'RPC error.', 'error');
+      }
+    }
+
+    resetConsoleWelcome();
+
+    if ($('btn-console-run')) {
+      $('btn-console-run').addEventListener('click', () => {
+        const inp = $('console-input');
+        if (!inp) return;
+        const val = inp.value;
+        inp.value = '';
+        executeConsoleCommand(val);
+        inp.focus();
+      });
+    }
+
+    if ($('btn-console-clear')) {
+      $('btn-console-clear').addEventListener('click', () => {
+        resetConsoleWelcome();
+        const inp = $('console-input');
+        if (inp) inp.focus();
+      });
+    }
+
+    document.querySelectorAll('[data-console-cmd]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cmd = btn.getAttribute('data-console-cmd');
+        if (cmd) executeConsoleCommand(cmd);
+      });
+    });
+
+    if ($('console-input')) {
+      $('console-input').addEventListener('keydown', (e) => {
+        const inp = $('console-input');
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          const val = inp.value;
+          inp.value = '';
+          executeConsoleCommand(val);
+        } else if (e.key === 'ArrowUp') {
+          if (consoleHistory.length > 0) {
+            e.preventDefault();
+            consoleHistIdx = Math.max(0, consoleHistIdx - 1);
+            inp.value = consoleHistory[consoleHistIdx] || '';
+          }
+        } else if (e.key === 'ArrowDown') {
+          if (consoleHistory.length > 0) {
+            e.preventDefault();
+            consoleHistIdx = Math.min(consoleHistory.length, consoleHistIdx + 1);
+            inp.value = consoleHistory[consoleHistIdx] || '';
+          }
+        } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
+          e.preventDefault();
+          resetConsoleWelcome();
+        }
+      });
+    }
 
     // Address label editor
     $('form-label').addEventListener('submit', async (e) => {
@@ -1724,9 +2241,12 @@
       }
     });
 
-    $('form-unlock').addEventListener('submit', async (e) => {
-      e.preventDefault();
+    const submitUnlockWallet = async () => {
       const passphrase = $('unlock-passphrase').value;
+      if (!passphrase) {
+        showToast('Enter your wallet passphrase.', 'err');
+        return;
+      }
       const timeout = Math.max(15, parseInt($('unlock-timeout').value, 10) || 600);
       const stakingOnly = $('unlock-staking-only').checked;
       $('unlock-passphrase').value = '';
@@ -1749,7 +2269,21 @@
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Unlock failed.', 'err');
       }
+    };
+
+    $('btn-unlock-submit').addEventListener('click', submitUnlockWallet);
+    ['unlock-passphrase', 'unlock-timeout'].forEach((id) => {
+      const el = $(id);
+      if (el) {
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            submitUnlockWallet();
+          }
+        });
+      }
     });
+    setSecretMasked($('unlock-passphrase'), true);
 
     // Validate address
     $('btn-validate-addr').addEventListener('click', async () => {
