@@ -75,6 +75,23 @@ def main() -> int:
         sections.append(f'    {{"{path_key}", "{mime}", {var_name}, {var_name}_len}},')
     sections.append("};")
     sections.append("")
+
+    # Also embed the Core splash artwork (splash3.png) for the native Win32 startup splash screen
+    splash_candidates = [
+        repo_root / "phoenix" / "assets" / "splash3.png",
+        repo_root / "src" / "qt" / "res" / "images" / "splash3.png",
+    ]
+    splash_path = next((p for p in splash_candidates if p.is_file()), None)
+    if splash_path is not None:
+        splash_raw = splash_path.read_bytes()
+        sections.append(format_byte_array("kPhoenixSplashPngData", splash_raw))
+        sections.append("static const size_t kPhoenixSplashPngSize = kPhoenixSplashPngData_len;")
+        sections.append("")
+    else:
+        sections.append("static const unsigned char kPhoenixSplashPngData[] = { 0x00 };")
+        sections.append("static const size_t kPhoenixSplashPngSize = 0;")
+        sections.append("")
+
     sections.append("inline const PhoenixStaticAsset* FindPhoenixStaticAsset(const char* path)")
     sections.append("{")
     sections.append("    if (!path) return NULL;")
