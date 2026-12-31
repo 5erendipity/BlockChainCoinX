@@ -584,8 +584,16 @@ bool CWallet::EraseFromWallet(uint256 hash)
         return false;
     {
         LOCK(cs_wallet);
-        if (mapWallet.erase(hash))
+        map<uint256, CWalletTx>::iterator it = mapWallet.find(hash);
+        if (it != mapWallet.end())
+        {
+            {
+                LOCK(cs_stakeCache);
+                mapStakeKernelCache.erase(&it->second);
+            }
+            mapWallet.erase(it);
             CWalletDB(strWalletFile).EraseTx(hash);
+        }
     }
     return true;
 }
@@ -1030,8 +1038,24 @@ int64_t CWallet::GetBalance() const
         for (map<uint256, CWalletTx>::const_iterator it = mapWallet.begin(); it != mapWallet.end(); ++it)
         {
             const CWalletTx* pcoin = &(*it).second;
-            if (pcoin->IsTrusted())
+            if ((pcoin->fAvailableCreditCached && pcoin->nAvailableCreditCached == 0) || !pcoin->HasUnspentValue())
+                continue;
+            int nDepth = pcoin->GetDepthInMainChainFast();
+            if (nDepth >= 1)
+            {
+                if (!IsFinalTx(*pcoin))
+                    continue;
+                if ((pcoin->IsCoinBase() || pcoin->IsCoinStake()) && nDepth < nCoinbaseMaturity)
+                    continue;
+                if (pcoin->fAvailableCreditCached)
+                    nTotal += pcoin->nAvailableCreditCached;
+                else
+                    nTotal += pcoin->GetAvailableCredit();
+            }
+            else if (nDepth == 0 && pcoin->IsTrusted())
+            {
                 nTotal += pcoin->GetAvailableCredit();
+            }
         }
     }
 
@@ -1079,20 +1103,20 @@ void CWallet::AvailableCoins(vector<COutput>& vCoins, bool fOnlyConfirmed, const
         {
             const CWalletTx* pcoin = &(*it).second;
 
+            if ((pcoin->fAvailableCreditCached && pcoin->nAvailableCreditCached == 0) || !pcoin->HasUnspentValue())
+                continue;
+
             if (!IsFinalTx(*pcoin))
                 continue;
 
-            if (fOnlyConfirmed && !pcoin->IsTrusted())
-                continue;
-
-            if (pcoin->IsCoinBase() && pcoin->GetBlocksToMaturity() > 0)
-                continue;
-
-            if(pcoin->IsCoinStake() && pcoin->GetBlocksToMaturity() > 0)
-                continue;
-
-            int nDepth = pcoin->GetDepthInMainChain();
+            int nDepth = pcoin->GetDepthInMainChainFast();
             if (nDepth < 0)
+                continue;
+
+            if (fOnlyConfirmed && nDepth < 1 && !pcoin->IsTrusted())
+                continue;
+
+            if ((pcoin->IsCoinBase() || pcoin->IsCoinStake()) && nDepth < nCoinbaseMaturity)
                 continue;
 
             for (unsigned int i = 0; i < pcoin->vout.size(); i++)
@@ -1114,15 +1138,19 @@ void CWallet::AvailableCoinsForStaking(vector<COutput>& vCoins, unsigned int nSp
         {
             const CWalletTx* pcoin = &(*it).second;
 
+            // Fast memory-only skip: ignore fully spent transactions before any mapBlockIndex lookup
+            if ((pcoin->fAvailableCreditCached && pcoin->nAvailableCreditCached == 0) || !pcoin->HasUnspentValue())
+                continue;
+
             // Filtering by tx timestamp instead of block timestamp may give false positives but never false negatives
             if (pcoin->nTime + nStakeMinAge > nSpendTime)
                 continue;
 
-            if (pcoin->GetBlocksToMaturity() > 0)
+            int nDepth = pcoin->GetDepthInMainChainFast();
+            if (nDepth < 1)
                 continue;
 
-            int nDepth = pcoin->GetDepthInMainChain();
-            if (nDepth < 1)
+            if ((pcoin->IsCoinBase() || pcoin->IsCoinStake()) && nDepth < nCoinbaseMaturity)
                 continue;
 
             for (unsigned int i = 0; i < pcoin->vout.size(); i++)
@@ -1527,35 +1555,30 @@ bool CWallet::GetStakeWeight(const CKeyStore& keystore, uint64_t& nMinWeight, ui
 
     nMinWeight = nMaxWeight = nWeight = 0;
 
-    CTxDB txdb("r");
+    // SelectCoinsForStaking() already verified main-chain depth >= 1 for every UTXO;
+    // avoid redundant per-UTXO LevelDB ReadTxIndex() + OpenSSL CBigNum allocations on the GUI/RPC thread.
+    int64_t nNow = GetTime();
     BOOST_FOREACH(PAIRTYPE(const CWalletTx*, unsigned int) pcoin, setCoins)
     {
-        CTxIndex txindex;
-        {
-            LOCK2(cs_main, cs_wallet);
-            if (!txdb.ReadTxIndex(pcoin.first->GetHash(), txindex))
-                continue;
-        }
+        int64_t nTimeWeight = GetWeight((int64_t)pcoin.first->nTime, nNow);
+        if (nTimeWeight <= 0)
+            continue;
 
-        int64_t nTimeWeight = GetWeight((int64_t)pcoin.first->nTime, (int64_t)GetTime());
-        CBigNum bnCoinDayWeight = CBigNum(pcoin.first->vout[pcoin.second].nValue) * nTimeWeight / COIN / (24 * 60 * 60);
+        uint64_t nCoinDayWeight = ComputeCoinDayWeight(pcoin.first->vout[pcoin.second].nValue, nTimeWeight);
 
         // Weight is greater than zero
-        if (nTimeWeight > 0)
-        {
-            nWeight += bnCoinDayWeight.getuint64();
-        }
+        nWeight += nCoinDayWeight;
 
         // Weight is greater than zero, but the maximum value isn't reached yet
-        if (nTimeWeight > 0 && nTimeWeight < nStakeMaxAge)
+        if (nTimeWeight < nStakeMaxAge)
         {
-            nMinWeight += bnCoinDayWeight.getuint64();
+            nMinWeight += nCoinDayWeight;
         }
 
         // Maximum weight was reached
         if (nTimeWeight == nStakeMaxAge)
         {
-            nMaxWeight += bnCoinDayWeight.getuint64();
+            nMaxWeight += nCoinDayWeight;
         }
     }
 
@@ -1594,38 +1617,214 @@ bool CWallet::CreateCoinStake(const CKeyStore& keystore, unsigned int nBits, int
     if (setCoins.empty())
         return false;
 
+    // Revalidate cached kernel metadata once whenever the best chain tip advances or reorgs.
+    if (pindexPrev != pindexStakeCacheTip)
+    {
+        LOCK2(cs_main, cs_stakeCache);
+        for (std::map<const CWalletTx*, CStakeKernelCacheEntry>::iterator it = mapStakeKernelCache.begin(); it != mapStakeKernelCache.end(); )
+        {
+            const CStakeKernelCacheEntry& e = it->second;
+            if (!e.pindexBlock || !e.pindexBlock->IsInMainChain() ||
+                (e.pindexModifier && !e.pindexModifier->IsInMainChain()))
+            {
+                mapStakeKernelCache.erase(it++);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        pindexStakeCacheTip = pindexPrev;
+    }
+
+    // Periodically prune spent transactions from the in-memory kernel cache to keep RAM bounded.
+    {
+        bool fNeedPrune = false;
+        {
+            LOCK(cs_stakeCache);
+            fNeedPrune = (mapStakeKernelCache.size() > setCoins.size() * 2 + 1024);
+        }
+        if (fNeedPrune)
+        {
+            LOCK2(cs_wallet, cs_stakeCache);
+            for (std::map<const CWalletTx*, CStakeKernelCacheEntry>::iterator it = mapStakeKernelCache.begin(); it != mapStakeKernelCache.end(); )
+            {
+                if (!it->first->HasUnspentValue())
+                    mapStakeKernelCache.erase(it++);
+                else
+                    ++it;
+            }
+        }
+    }
+
+    // Pre-decode compact target once per staking round for zero-allocation stack kernel checks.
+    uint64_t targetLimbs[4];
+    bool fUseFastKernel = PrepareTargetPerCoinDay(nBits, targetLimbs);
+
+    // Snapshot warm cache entries under a single cs_stakeCache lock to avoid per-UTXO mutex churn.
+    typedef std::pair<const CWalletTx*, unsigned int> CoinPair;
+    std::vector<std::pair<CoinPair, CStakeKernelCacheEntry> > vWork;
+    vWork.reserve(setCoins.size());
+    std::vector<CoinPair> vCold;
+    {
+        LOCK(cs_stakeCache);
+        BOOST_FOREACH(const CoinPair& pcoin, setCoins)
+        {
+            std::map<const CWalletTx*, CStakeKernelCacheEntry>::iterator itCache = mapStakeKernelCache.find(pcoin.first);
+            if (itCache != mapStakeKernelCache.end())
+            {
+                if (itCache->second.pindexBlock != NULL &&
+                    (pcoin.first->hashBlock == 0 || itCache->second.hashBlock == pcoin.first->hashBlock))
+                {
+                    vWork.push_back(std::make_pair(pcoin, itCache->second));
+                    continue;
+                }
+                mapStakeKernelCache.erase(itCache);
+            }
+            vCold.push_back(pcoin);
+        }
+    }
+
+    if (!vCold.empty())
+    {
+        CTxDB txdb("r");
+        BOOST_FOREACH(const CoinPair& pcoin, vCold)
+        {
+            if (fShutdown || pindexPrev != pindexBest)
+                break;
+
+            // Re-check cache in case multiple outputs from the same tx were in vCold
+            CStakeKernelCacheEntry entry;
+            bool fFound = false;
+            {
+                LOCK(cs_stakeCache);
+                std::map<const CWalletTx*, CStakeKernelCacheEntry>::iterator itCache = mapStakeKernelCache.find(pcoin.first);
+                if (itCache != mapStakeKernelCache.end() && itCache->second.pindexBlock != NULL)
+                {
+                    entry = itCache->second;
+                    fFound = true;
+                }
+            }
+
+            if (!fFound)
+            {
+                CTxIndex txindex;
+                {
+                    LOCK2(cs_main, cs_wallet);
+                    if (!txdb.ReadTxIndex(pcoin.first->GetHash(), txindex))
+                        continue;
+                }
+
+                // Fast path: if pcoin->hashBlock is already indexed in main chain at the exact disk position,
+                // reuse CBlockIndex directly (avoids blk*.dat read AND Scrypt block.GetHash()).
+                const CBlockIndex* pindexFrom = NULL;
+                uint256 hashBlockFrom = 0;
+                unsigned int nTimeBlockFrom = 0;
+                if (pcoin.first->hashBlock != 0)
+                {
+                    LOCK(cs_main);
+                    std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(pcoin.first->hashBlock);
+                    if (mi != mapBlockIndex.end() && mi->second && mi->second->IsInMainChain() &&
+                        mi->second->nFile == txindex.pos.nFile && mi->second->nBlockPos == txindex.pos.nBlockPos)
+                    {
+                        pindexFrom = mi->second;
+                        hashBlockFrom = pcoin.first->hashBlock;
+                        nTimeBlockFrom = (unsigned int)pindexFrom->GetBlockTime();
+                    }
+                }
+
+                if (pindexFrom == NULL)
+                {
+                    // Fallback: read block header once from disk and resolve its CBlockIndex
+                    CBlock block;
+                    {
+                        LOCK2(cs_main, cs_wallet);
+                        if (!block.ReadFromDisk(txindex.pos.nFile, txindex.pos.nBlockPos, false))
+                            continue;
+                    }
+                    hashBlockFrom = block.GetHash();
+                    nTimeBlockFrom = (unsigned int)block.GetBlockTime();
+                    {
+                        LOCK(cs_main);
+                        std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashBlockFrom);
+                        if (mi == mapBlockIndex.end() || !mi->second || !mi->second->IsInMainChain())
+                            continue;
+                        pindexFrom = mi->second;
+                    }
+                }
+
+                entry.hashBlock = hashBlockFrom;
+                entry.pindexBlock = pindexFrom;
+                entry.nTimeBlockFrom = nTimeBlockFrom;
+                entry.nTxPrevOffset = txindex.pos.nTxPos - txindex.pos.nBlockPos;
+                entry.pindexModifier = NULL;
+                entry.pindexModifierCheckedTip = NULL;
+                entry.nStakeModifier = 0;
+                {
+                    LOCK(cs_stakeCache);
+                    mapStakeKernelCache[pcoin.first] = entry;
+                }
+            }
+            vWork.push_back(std::make_pair(pcoin, entry));
+        }
+    }
+
     int64_t nCredit = 0;
     CScript scriptPubKeyKernel;
-    CTxDB txdb("r");
-    BOOST_FOREACH(PAIRTYPE(const CWalletTx*, unsigned int) pcoin, setCoins)
+    static int nMaxStakeSearchInterval = 60;
+    unsigned int nSearchSteps = nSearchInterval > 0 ? (unsigned int)min(nSearchInterval, (int64_t)nMaxStakeSearchInterval) : 0;
+    for (size_t idx = 0; idx < vWork.size(); ++idx)
     {
-        CTxIndex txindex;
-        {
-            LOCK2(cs_main, cs_wallet);
-            if (!txdb.ReadTxIndex(pcoin.first->GetHash(), txindex))
-                continue;
-        }
+        if (fShutdown || pindexPrev != pindexBest)
+            break;
 
-        // Read block header
-        CBlock block;
-        {
-            LOCK2(cs_main, cs_wallet);
-            if (!block.ReadFromDisk(txindex.pos.nFile, txindex.pos.nBlockPos, false))
-                continue;
-        }
+        const CoinPair& pcoin = vWork[idx].first;
+        CStakeKernelCacheEntry& entry = vWork[idx].second;
 
-        static int nMaxStakeSearchInterval = 60;
-        if (block.GetBlockTime() + nStakeMinAge > txNew.nTime - nMaxStakeSearchInterval)
+        if (entry.nTimeBlockFrom + nStakeMinAge > txNew.nTime - nMaxStakeSearchInterval)
             continue; // only count coins meeting min age requirement
 
-        bool fKernelFound = false;
-        for (unsigned int n=0; n<min(nSearchInterval,(int64_t)nMaxStakeSearchInterval) && !fKernelFound && !fShutdown && pindexPrev == pindexBest; n++)
+        if (entry.pindexModifier == NULL)
         {
-            // Search backward in time from the given txNew timestamp 
+            // Young coins (< ~5.8h) cannot resolve a modifier until new blocks arrive; skip until tip advances.
+            if (entry.pindexModifierCheckedTip == pindexPrev)
+                continue;
+            bool fResolved = false;
+            {
+                LOCK(cs_main);
+                fResolved = GetKernelStakeModifierIndex(entry.hashBlock, entry.nStakeModifier, entry.pindexModifier, false);
+            }
+            entry.pindexModifierCheckedTip = pindexPrev;
+            {
+                LOCK(cs_stakeCache);
+                mapStakeKernelCache[pcoin.first] = entry;
+            }
+            if (!fResolved)
+                continue;
+        }
+
+        bool fKernelFound = false;
+        unsigned int nTimeTxPrev = pcoin.first->nTime;
+        int64_t nValueIn = pcoin.first->vout[pcoin.second].nValue;
+        for (unsigned int n = 0; n < nSearchSteps && !fKernelFound && !fShutdown && pindexPrev == pindexBest; n++)
+        {
+            // Search backward in time from the given txNew timestamp
             // Search nSearchInterval seconds back up to nMaxStakeSearchInterval
             uint256 hashProofOfStake = 0, targetProofOfStake = 0;
-            COutPoint prevoutStake = COutPoint(pcoin.first->GetHash(), pcoin.second);
-            if (CheckStakeKernelHash(nBits, block, txindex.pos.nTxPos - txindex.pos.nBlockPos, *pcoin.first, prevoutStake, txNew.nTime - n, hashProofOfStake, targetProofOfStake))
+            bool fHit = false;
+            if (fUseFastKernel)
+            {
+                if (CheckStakeKernelHashFast(targetLimbs, entry.nStakeModifier, entry.nTimeBlockFrom, entry.nTxPrevOffset, nTimeTxPrev, nValueIn, pcoin.second, txNew.nTime - n))
+                {
+                    // Confirm candidate with exact OpenSSL CBigNum kernel check before signing
+                    fHit = CheckStakeKernelHashWithModifier(nBits, entry.nStakeModifier, entry.nTimeBlockFrom, entry.nTxPrevOffset, nTimeTxPrev, nValueIn, pcoin.second, txNew.nTime - n, hashProofOfStake, targetProofOfStake);
+                }
+            }
+            else
+            {
+                fHit = CheckStakeKernelHashWithModifier(nBits, entry.nStakeModifier, entry.nTimeBlockFrom, entry.nTxPrevOffset, nTimeTxPrev, nValueIn, pcoin.second, txNew.nTime - n, hashProofOfStake, targetProofOfStake);
+            }
+            if (fHit)
             {
                 // Found a kernel
                 if (fDebug && GetBoolArg("-printcoinstake"))

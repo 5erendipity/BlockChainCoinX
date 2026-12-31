@@ -100,11 +100,14 @@ static void ipcThread2(void* pArg)
 
     while (true)
     {
-        ptime d = boost::posix_time::microsec_clock::universal_time() + millisec(100);
-        if (mq->timed_receive(&buffer, sizeof(buffer), nSize, nPriority, d))
+        if (mq->try_receive(&buffer, sizeof(buffer), nSize, nPriority))
         {
             uiInterface.ThreadSafeHandleURI(std::string(buffer, nSize));
             MilliSleep(1000);
+        }
+        else
+        {
+            MilliSleep(100);
         }
 
         if (fShutdown)

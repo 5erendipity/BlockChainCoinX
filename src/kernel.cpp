@@ -242,6 +242,215 @@ static bool GetKernelStakeModifier(uint256 hashBlockFrom, uint64_t& nStakeModifi
     return true;
 }
 
+// Resolve the stake modifier and its CBlockIndex* so staking callers can cache and invalidate on reorg
+bool GetKernelStakeModifierIndex(uint256 hashBlockFrom, uint64_t& nStakeModifier, const CBlockIndex*& pindexModifier, bool fPrintProofOfStake)
+{
+    nStakeModifier = 0;
+    pindexModifier = NULL;
+    std::map<uint256, CBlockIndex*>::const_iterator mi = mapBlockIndex.find(hashBlockFrom);
+    if (mi == mapBlockIndex.end())
+        return error("GetKernelStakeModifierIndex() : block not indexed");
+    const CBlockIndex* pindexFrom = mi->second;
+    int64_t nStakeModifierTime = pindexFrom->GetBlockTime();
+    int64_t nStakeModifierSelectionInterval = GetStakeModifierSelectionInterval();
+    const CBlockIndex* pindex = pindexFrom;
+    // loop to find the stake modifier later by a selection interval
+    while (nStakeModifierTime < pindexFrom->GetBlockTime() + nStakeModifierSelectionInterval)
+    {
+        if (!pindex->pnext)
+        {   // reached best block; may happen if node is behind on block chain
+            if (fPrintProofOfStake || (pindex->GetBlockTime() + nStakeMinAge - nStakeModifierSelectionInterval > GetAdjustedTime()))
+                return error("GetKernelStakeModifierIndex() : reached best block %s at height %d from block %s",
+                    pindex->GetBlockHash().ToString().c_str(), pindex->nHeight, hashBlockFrom.ToString().c_str());
+            else
+                return false;
+        }
+        pindex = pindex->pnext;
+        if (pindex->GeneratedStakeModifier())
+        {
+            nStakeModifierTime = pindex->GetBlockTime();
+        }
+    }
+    nStakeModifier = pindex->nStakeModifier;
+    pindexModifier = pindex;
+    return true;
+}
+
+bool CheckStakeKernelHashWithModifier(unsigned int nBits, uint64_t nStakeModifier, unsigned int nTimeBlockFrom, unsigned int nTxPrevOffset, unsigned int nTimeTxPrev, int64_t nValueIn, unsigned int nPrevout, unsigned int nTimeTx, uint256& hashProofOfStake, uint256& targetProofOfStake, bool fPrintProofOfStake)
+{
+    if (nTimeTx < nTimeTxPrev)  // Transaction timestamp violation
+        return error("CheckStakeKernelHashWithModifier() : nTime violation");
+
+    if (nTimeBlockFrom + nStakeMinAge > nTimeTx) // Min age requirement
+        return error("CheckStakeKernelHashWithModifier() : min age violation");
+
+    CBigNum bnTargetPerCoinDay;
+    bnTargetPerCoinDay.SetCompact(nBits);
+
+    CBigNum bnCoinDayWeight = CBigNum(nValueIn) * GetWeight((int64_t)nTimeTxPrev, (int64_t)nTimeTx) / COIN / (24 * 60 * 60);
+    CBigNum bnTarget = bnCoinDayWeight * bnTargetPerCoinDay;
+    targetProofOfStake = bnTarget.getuint256();
+
+    // Calculate hash (byte-for-byte identical preimage to CheckStakeKernelHash)
+    CDataStream ss(SER_GETHASH, 0);
+    ss << nStakeModifier;
+    ss << nTimeBlockFrom << nTxPrevOffset << nTimeTxPrev << nPrevout << nTimeTx;
+    hashProofOfStake = Hash(ss.begin(), ss.end());
+
+    if (fPrintProofOfStake)
+    {
+        printf("CheckStakeKernelHashWithModifier() : check modifier=0x%016"PRIx64" nTimeBlockFrom=%u nTxPrevOffset=%u nTimeTxPrev=%u nPrevout=%u nTimeTx=%u hashProof=%s\n",
+            nStakeModifier,
+            nTimeBlockFrom, nTxPrevOffset, nTimeTxPrev, nPrevout, nTimeTx,
+            hashProofOfStake.ToString().c_str());
+    }
+
+    // Now check if proof-of-stake hash meets target protocol
+    if (CBigNum(hashProofOfStake) > bnTarget)
+        return false;
+
+    if (fDebug && !fPrintProofOfStake)
+    {
+        printf("CheckStakeKernelHashWithModifier() : pass modifier=0x%016"PRIx64" nTimeBlockFrom=%u nTxPrevOffset=%u nTimeTxPrev=%u nPrevout=%u nTimeTx=%u hashProof=%s\n",
+            nStakeModifier,
+            nTimeBlockFrom, nTxPrevOffset, nTimeTxPrev, nPrevout, nTimeTx,
+            hashProofOfStake.ToString().c_str());
+    }
+    return true;
+}
+
+static inline void KernelWriteLE32(unsigned char* p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 0xff);
+    p[1] = (unsigned char)((v >> 8) & 0xff);
+    p[2] = (unsigned char)((v >> 16) & 0xff);
+    p[3] = (unsigned char)((v >> 24) & 0xff);
+}
+
+static inline void KernelWriteLE64(unsigned char* p, uint64_t v)
+{
+    KernelWriteLE32(p, (uint32_t)(v & 0xffffffffULL));
+    KernelWriteLE32(p + 4, (uint32_t)(v >> 32));
+}
+
+static inline uint64_t KernelReadLE64(const unsigned char* p)
+{
+    return ((uint64_t)p[0]) |
+           ((uint64_t)p[1] << 8) |
+           ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) |
+           ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) |
+           ((uint64_t)p[7] << 56);
+}
+
+uint64_t ComputeCoinDayWeight(int64_t nValueIn, int64_t nTimeWeight)
+{
+    if (nValueIn <= 0 || nTimeWeight <= 0)
+        return 0;
+    static const uint64_t nDivisor = (uint64_t)COIN * (24ULL * 60ULL * 60ULL);
+#if defined(__SIZEOF_INT128__)
+    return (uint64_t)(((__uint128_t)(uint64_t)nValueIn * (__uint128_t)(uint64_t)nTimeWeight) / nDivisor);
+#else
+    uint64_t a = (uint64_t)nValueIn;
+    uint64_t b = (uint64_t)nTimeWeight;
+    uint64_t a0 = a & 0xffffffffULL, a1 = a >> 32;
+    uint64_t b0 = b & 0xffffffffULL, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffULL) + (p10 & 0xffffffffULL);
+    uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    uint64_t lo = (mid << 32) | (p00 & 0xffffffffULL);
+    uint64_t q = 0, r = hi;
+    for (int i = 63; i >= 0; --i)
+    {
+        bool carry = (r >> 63) != 0;
+        r = (r << 1) | ((lo >> i) & 1ULL);
+        if (carry || r >= nDivisor)
+        {
+            r -= nDivisor;
+            q |= (1ULL << i);
+        }
+    }
+    return q;
+#endif
+}
+
+bool PrepareTargetPerCoinDay(unsigned int nBits, uint64_t targetLimbs[4])
+{
+    CBigNum bnTargetPerCoinDay;
+    bnTargetPerCoinDay.SetCompact(nBits);
+    if (bnTargetPerCoinDay <= 0)
+        return false;
+    uint256 target = bnTargetPerCoinDay.getuint256();
+    if (CBigNum(target) != bnTargetPerCoinDay)
+        return false;
+    const unsigned char* raw = (const unsigned char*)&target;
+    for (int i = 0; i < 4; ++i)
+        targetLimbs[i] = KernelReadLE64(raw + i * 8);
+    return true;
+}
+
+bool CheckStakeKernelHashFast(const uint64_t targetLimbs[4], uint64_t nStakeModifier, unsigned int nTimeBlockFrom, unsigned int nTxPrevOffset, unsigned int nTimeTxPrev, int64_t nValueIn, unsigned int nPrevout, unsigned int nTimeTx)
+{
+    if (nTimeTx < nTimeTxPrev)
+        return false;
+    if (nTimeBlockFrom + nStakeMinAge > nTimeTx)
+        return false;
+    int64_t nTimeWeight = GetWeight((int64_t)nTimeTxPrev, (int64_t)nTimeTx);
+    uint64_t nCoinDayWeight = ComputeCoinDayWeight(nValueIn, nTimeWeight);
+    if (nCoinDayWeight == 0)
+        return false;
+
+    unsigned char buf[28];
+    KernelWriteLE64(buf, nStakeModifier);
+    KernelWriteLE32(buf + 8, (uint32_t)nTimeBlockFrom);
+    KernelWriteLE32(buf + 12, (uint32_t)nTxPrevOffset);
+    KernelWriteLE32(buf + 16, (uint32_t)nTimeTxPrev);
+    KernelWriteLE32(buf + 20, (uint32_t)nPrevout);
+    KernelWriteLE32(buf + 24, (uint32_t)nTimeTx);
+
+    unsigned char hash1[32], hash2[32];
+    SHA256(buf, sizeof(buf), hash1);
+    SHA256(hash1, sizeof(hash1), hash2);
+
+    uint64_t prod[4];
+    uint64_t carry = 0;
+    for (int i = 0; i < 4; ++i)
+    {
+#if defined(__SIZEOF_INT128__)
+        __uint128_t p = (__uint128_t)targetLimbs[i] * (__uint128_t)nCoinDayWeight + (__uint128_t)carry;
+        prod[i] = (uint64_t)p;
+        carry = (uint64_t)(p >> 64);
+#else
+        uint64_t a0 = targetLimbs[i] & 0xffffffffULL, a1 = targetLimbs[i] >> 32;
+        uint64_t b0 = nCoinDayWeight & 0xffffffffULL, b1 = nCoinDayWeight >> 32;
+        uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+        uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffULL) + (p10 & 0xffffffffULL);
+        uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+        uint64_t lo = (mid << 32) | (p00 & 0xffffffffULL);
+        uint64_t sum = lo + carry;
+        if (sum < lo)
+            hi++;
+        prod[i] = sum;
+        carry = hi;
+#endif
+    }
+
+    if (carry > 0)
+        return true;
+
+    for (int i = 3; i >= 0; --i)
+    {
+        uint64_t h = KernelReadLE64(hash2 + i * 8);
+        if (h > prod[i])
+            return false;
+        if (h < prod[i])
+            return true;
+    }
+    return true;
+}
+
 // ppcoin kernel protocol
 // coinstake must meet hash target according to the protocol:
 // kernel (input 0) must meet the formula
