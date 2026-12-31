@@ -348,6 +348,15 @@ code {
   cursor: not-allowed;
 }
 
+.btn-safe-eject,
+.btn-safe-eject:disabled {
+  opacity: 1;
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #f87171;
+  cursor: default;
+}
+
 .full-width {
   width: 100%;
 }

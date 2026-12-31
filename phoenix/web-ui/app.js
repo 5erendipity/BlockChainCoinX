@@ -1821,6 +1821,9 @@
         $('sidebar-conn-state').textContent = 'Encrypted';
         renderAll();
         showToast('wallet.dat encrypted — daemon stopping cleanly.', 'ok');
+        if (!state.previewMode) {
+          monitorDaemonShutdownForSafeEject(true);
+        }
       } catch (err) {
         clearEncryptInputs();
         showToast(err instanceof Error ? err.message : 'Wallet encryption failed.', 'err');
@@ -1844,6 +1847,97 @@
     });
 
     // Safe USB Shutdown
+    let shutdownProbeTimer = null;
+
+    function markSafeToEject(isEncryptRestart) {
+      const shutBtn = $('btn-safe-shutdown');
+      if (shutBtn) {
+        shutBtn.disabled = true;
+        shutBtn.classList.remove('btn-secondary');
+        shutBtn.classList.add('btn-safe-eject');
+        shutBtn.textContent = 'Safe to Eject';
+        shutBtn.title = 'Daemon has flushed wallet.dat and shut down cleanly. Safe to eject USB drive.';
+      }
+      if (!isEncryptRestart) {
+        $('sidebar-conn-state').textContent = 'Safe to Eject';
+        $('connection-banner').hidden = false;
+        $('connection-banner-title').textContent = 'Daemon Stopped — Safe to Eject';
+        $('connection-banner-text').textContent =
+          'BlockChainCoinX has flushed wallet.dat and shut down cleanly. You can safely close this window or eject your USB drive.';
+        $('btn-retry-conn').hidden = true;
+        showToast('Daemon stopped cleanly — Safe to Eject USB.', 'ok');
+      }
+    }
+
+    function monitorDaemonShutdownForSafeEject(isEncryptRestart) {
+      if (shutdownProbeTimer) {
+        window.clearTimeout(shutdownProbeTimer);
+        shutdownProbeTimer = null;
+      }
+
+      const shutBtn = $('btn-safe-shutdown');
+      if (shutBtn) {
+        shutBtn.disabled = true;
+        shutBtn.classList.remove('btn-safe-eject');
+        shutBtn.textContent = 'Shutting Down…';
+      }
+
+      // Wait for the embedded HTTP server to go offline, then allow a 6s grace
+      // window so bitdb.Flush(true) + StopNode() + USB write cache finish cleanly.
+      const FLUSH_GRACE_MS = 6000;
+      const MAX_WAIT_MS = 30000;
+      const startedAt = Date.now();
+      let offlineAt = null;
+
+      async function probeOnce() {
+        const now = Date.now();
+        if (offlineAt === null) {
+          let stillAlive = false;
+          try {
+            const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            const abortId = ctrl ? window.setTimeout(() => ctrl.abort(), 1200) : null;
+            const res = await fetch('/', {
+              method: 'GET',
+              cache: 'no-store',
+              signal: ctrl ? ctrl.signal : undefined,
+            });
+            if (abortId) window.clearTimeout(abortId);
+            if (res && res.ok) {
+              stillAlive = true;
+            }
+          } catch {
+            stillAlive = false;
+          }
+
+          if (!stillAlive) {
+            offlineAt = Date.now();
+          } else if (now - startedAt >= MAX_WAIT_MS) {
+            // Timed out waiting for listener to drop; do not falsely claim Safe to Eject
+            if (shutBtn) {
+              shutBtn.textContent = 'Still Stopping…';
+            }
+            return;
+          }
+        }
+
+        if (offlineAt !== null) {
+          const elapsedFlush = Date.now() - offlineAt;
+          if (elapsedFlush >= FLUSH_GRACE_MS) {
+            markSafeToEject(isEncryptRestart);
+            return;
+          }
+          if (shutBtn) {
+            const remainSec = Math.max(1, Math.ceil((FLUSH_GRACE_MS - elapsedFlush) / 1000));
+            shutBtn.textContent = `Flushing… ${remainSec}s`;
+          }
+        }
+
+        shutdownProbeTimer = window.setTimeout(probeOnce, 500);
+      }
+
+      shutdownProbeTimer = window.setTimeout(probeOnce, 600);
+    }
+
     $('btn-safe-shutdown').addEventListener('click', () => {
       if (state.previewMode) return;
       openModal('modal-shutdown');
@@ -1859,14 +1953,14 @@
           state.pollTimer = null;
         }
         closeModal('modal-shutdown');
-        $('sidebar-conn-state').textContent = 'Stopped';
+        $('sidebar-conn-state').textContent = 'Stopping…';
         $('connection-banner').hidden = false;
         $('connection-banner-title').textContent = 'Node Shutting Down Safely';
         $('connection-banner-text').textContent =
-          'Graceful shutdown requested. Wait 5–10 seconds for blockchaincoinx to finish flushing wallet.dat and exit before unplugging a USB drive.';
+          'Graceful shutdown requested. Waiting for blockchaincoinx to finish flushing wallet.dat and exit before ejecting USB…';
         $('btn-retry-conn').hidden = true;
-        $('btn-safe-shutdown').disabled = true;
-        showToast('Safe shutdown initiated. Wait 5–10s before ejecting USB.', 'ok');
+        showToast('Safe shutdown initiated. Waiting for clean disk flush…', 'ok');
+        monitorDaemonShutdownForSafeEject(false);
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Shutdown request failed.', 'err');
       }

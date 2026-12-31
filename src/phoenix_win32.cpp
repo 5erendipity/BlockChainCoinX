@@ -889,7 +889,7 @@ static DWORD WINAPI PhoenixSplashThreadProc(LPVOID lpParam)
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = PhoenixSplashWndProc;
     wc.hInstance = hInst;
-    wc.hCursor = LoadCursorW(NULL, IDC_WAIT);
+    wc.hCursor = LoadCursorA(NULL, IDC_WAIT);
     wc.lpszClassName = kSplashClassName;
     RegisterClassExW(&wc);
 
