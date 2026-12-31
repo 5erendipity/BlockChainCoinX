@@ -5,21 +5,20 @@
 > **Branch:** `xccx-core` (`v1.1.1.1XM`)
 > **Best for:** Production server deployments, full-node Proof-of-Stake (PoS) staking, block production, RPC/API/explorer backends, and ShadowSend encrypted message relay.
 >
-> *Looking for a fast-syncing desktop or CLI wallet for everyday transactions and encrypted messaging?* See the **[`light-wallet` branch](https://github.com/5erendipity/BlockChainCoinX/tree/light-wallet)** (~2–3 minute setup, ~680 MB pruned footprint).
+> *Looking for a portable single-EXE full Core desktop wallet with a modern browser UI?* See the **[`PhoeniX` branch](https://github.com/5erendipity/BlockChainCoinX/tree/PhoeniX)** (full archival Core daemon + embedded local UI + optional Core bootstrap resync).
 
 ---
 
 ## Which Edition Should I Use?
 
-| Feature | **Core (`xccx-core`)** *(this branch)* | **Lite Wallet (`light-wallet`)** |
+| Feature | **Core (`xccx-core`)** *(this branch)* | **PhoeniX (`PhoeniX`)** |
 | :--- | :--- | :--- |
-| **Best Application** | Production servers, full-node PoS staking, block production, API/explorer backends, encrypted message relay | Everyday desktop & CLI users, fast sync, smaller disk footprint, fast coin transactions & encrypted messaging |
-| **Blockchain Storage** | Full archival chain (`txindex=1`, ~1.6 GB+) | Pruned UTXO chain (`-prune=48`, ~680 MB) |
-| **Staking & Block Production** | **Enabled** (full PoW + PoA + PoS validation & staking) | Disabled by default (`-staking=0`) |
-| **Sync Method** | Strictly pure peer-to-peer (optional manual full bootstrap via GitHub Releases) | Automatic HTTPS Fast Bootstrap (~2–3 min) with P2P fallback |
-| **ShadowSend Messaging** | Full encrypted messaging + public network relay | Full encrypted messaging (client mode) |
-| **Binaries** | `blockchaincoinxd`, `blockchaincoinx-qt` | `blockchaincoinxd-lite`, `blockchaincoinx-qt-lite` |
-
+| **Best Application** | Production servers, full-node PoS staking, block production, API/explorer backends, Qt desktop & encrypted message relay | Portable USB / desktop single-EXE full Core wallet with modern local browser UI |
+| **Blockchain Storage** | Full archival chain (`txindex=1`, ~1.6 GB+) | Full archival chain (`txindex=1`, ~1.6 GB+) |
+| **Staking & Block Production** | **Enabled** (full PoW + PoA + PoS validation & staking) | **Enabled** (full Core daemon + Staking & UTXO dashboard) |
+| **Sync Method** | Pure peer-to-peer (optional manual full `bootstrap.dat` via GitHub Releases) | Pure peer-to-peer or 1-click Core Full Bootstrap / local `.tar.gz` resync |
+| **ShadowSend Messaging** | Full encrypted messaging + public network relay | Full encrypted messaging + threaded Conversations UI |
+| **Binaries** | `blockchaincoinxd`, `blockchaincoinx-qt` | `blockchaincoinx.exe` (single-EXE portable) |
 ---
 
 ## Core Highlights (`v1.1.1.1XM`)
@@ -39,7 +38,6 @@
 ./blockchaincoinxd getstakinginfo
 ```
 
-> **Note:** Core full-node data directories (`~/.blockchaincoinx` / `%APPDATA%\blockchaincoinx`) are **not** interchangeable with pruned `light-wallet` data directories.
 
 ---
 
@@ -67,7 +65,7 @@ A secure, transparent, digital medium of exchange for non-reversible intellectua
 
 ## Protocol History
 
-- **XCCX `v1.1.1.1XM` Core & Lite (Current)** — ShadowSend (`smsg`) integration, P2P/RPC port separation (`33090`/`33100`), block `807,152` `EC_POINT` crash fix, Qt startup progress bar, static 64-bit Linux/Windows builds.
+- **XCCX `v1.1.1.1XM` Core (Current)** — ShadowSend (`smsg`) integration, P2P/RPC port separation (`33090`/`33100`), block `807,152` `EC_POINT` crash fix, Qt startup progress bar, static 64-bit Linux/Windows builds.
 - **XCCX `v1.1.1.1x` (`61116`) XOOX — 02/03/23** *(v1.1.1 retired by U.A.S.F.)*
 - **XCCX Infinity (`61116`) !YaY! — 03/20/22 (Mandatory)** *(1.1.0 retired by U.A.S.F.)*
 - **XCCX Infinity Update — 11/11/21 (Mandatory)** *(1.0.0 / 60016 retired 12/11/21)*

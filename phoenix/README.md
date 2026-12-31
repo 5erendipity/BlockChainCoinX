@@ -1,8 +1,8 @@
 # BlockChainCoinX — PhoeniX (Stage 1B Local Browser-UI Wallet)
 
-**PhoeniX** is a strictly additive, zero-dependency static browser wallet UI (`phoenix/web-ui/`) paired with a loopback-only local HTTP bridge (`phoenix/bridge/`) that talks directly to your local `blockchaincoinxd` or `blockchaincoinxd-lite` daemon over `127.0.0.1` JSON-RPC.
+**PhoeniX** is a strictly additive, zero-dependency static browser wallet UI (`phoenix/web-ui/`) paired with a loopback-only local HTTP bridge (`phoenix/bridge/`) that talks directly to your local `blockchaincoinxd` daemon over `127.0.0.1` JSON-RPC.
 
-It leaves existing Qt wallets (`blockchaincoinx-qt`, `blockchaincoinx-qt-lite`), `wallet.dat`, consensus rules, and live `WebWaL` completely untouched, while unlocking clean **macOS Universal (`arm64` + `x86_64`)** desktop support and a shared UI layer across Windows, Linux, macOS, and Web.
+It leaves existing Qt wallets (`blockchaincoinx-qt`), `wallet.dat`, consensus rules, and live `WebWaL` completely untouched, while unlocking clean **macOS Universal (`arm64` + `x86_64`)** desktop support and a shared UI layer across Windows, Linux, macOS, and Web.
 
 ---
 
@@ -19,13 +19,11 @@ It leaves existing Qt wallets (`blockchaincoinx-qt`, `blockchaincoinx-qt-lite`),
 
 ## Quick Start (Windows / Linux / macOS)
 
-1. Make sure `blockchaincoinxd` (or `blockchaincoinxd-lite`) is running locally with `server=1`, `rpcbind=127.0.0.1`, `rpcuser`, and `rpcpassword` in `blockchaincoinx.conf`.
+1. Make sure `blockchaincoinxd` is running locally with `server=1`, `rpcbind=127.0.0.1`, `rpcuser`, and `rpcpassword` in `blockchaincoinx.conf`.
 2. Launch PhoeniX:
    - **macOS / Linux:**
      ```bash
      ./phoenix/launch-phoenix.sh
-     # Or for Lite wallet datadir:
-     ./phoenix/launch-phoenix.sh --lite
      ```
    - **Windows:**
      ```bat
