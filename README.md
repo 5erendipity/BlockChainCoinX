@@ -58,6 +58,7 @@ A secure, transparent, digital medium of exchange for non-reversible intellectua
 - **Website:** https://www.blockchaincoin.dev/
 - **Block Explorer:** https://chainz.cryptoid.info/xccx/
 - **Releases:** https://github.com/5erendipity/BlockChainCoinX/releases
+- **Building from Source:** [BUILDING.md](./BUILDING.md)
 - **X (Twitter):** https://x.com/blockchaincoinx
 - **Telegram:** https://t.me/blockchaincoinxcore
 
