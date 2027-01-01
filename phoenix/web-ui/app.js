@@ -1432,7 +1432,8 @@
     $('cc-stat-amount').textContent = `${fmtAmount(fromSats(plan.totalSats), 8)} XCCX`;
     $('cc-stat-total-avail').textContent = `of ${fmtInt(state.utxos.length)} UTXO${state.utxos.length === 1 ? '' : 's'}`;
     $('cc-stat-fee').textContent = `${fmtAmount(fromSats(plan.feeSats), 8)} XCCX`;
-    $('cc-stat-feerate').textContent = `${fmtAmount(fromSats(getBaseFeePerKbSats()), 4)} XCCX/kB min`;
+    const baseFeeNum = Number(fromSats(getBaseFeePerKbSats()).toFixed(8));
+    $('cc-stat-feerate').textContent = `${baseFeeNum} Minimum transaction fee`;
 
     const afterEl = $('cc-stat-after');
     const changeSubEl = $('cc-stat-change');
@@ -1525,10 +1526,21 @@
         return b.totalSats - a.totalSats;
       });
 
-      // Expand top address group automatically on initial open (matches Qt Coin Control UX)
-      if (!cc.expandedInitialized && groups.length > 0) {
-        cc.expandedAddresses.add(groups[0].address);
-        cc.expandedInitialized = true;
+      function createDoubleChevronSvg() {
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('class', 'cc-double-chevron');
+        svg.setAttribute('viewBox', '0 0 14 14');
+        svg.setAttribute('width', '13');
+        svg.setAttribute('height', '13');
+        svg.setAttribute('aria-hidden', 'true');
+        const p1 = document.createElementNS(svgNS, 'path');
+        p1.setAttribute('d', 'M3.2 3L7.2 7L3.2 11');
+        const p2 = document.createElementNS(svgNS, 'path');
+        p2.setAttribute('d', 'M7.2 3L11.2 7L7.2 11');
+        svg.appendChild(p1);
+        svg.appendChild(p2);
+        return svg;
       }
 
       groups.forEach((grp) => {
@@ -1548,10 +1560,11 @@
         const ctrlTd = el('td', 'cc-col-tree-check');
         const ctrlWrap = el('span', 'cc-tree-ctrl');
 
-        const expBtn = el('button', 'cc-expand-btn', isExpanded ? '▾' : '▸');
+        const expBtn = el('button', `cc-expand-btn${isExpanded ? ' is-expanded' : ''}`);
         expBtn.type = 'button';
         expBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
         expBtn.setAttribute('aria-label', `${isExpanded ? 'Collapse' : 'Expand'} ${grp.address}`);
+        expBtn.appendChild(createDoubleChevronSvg());
         expBtn.addEventListener('click', (e) => {
           e.stopPropagation();
           if (cc.expandedAddresses.has(grp.address)) cc.expandedAddresses.delete(grp.address);
@@ -1579,19 +1592,20 @@
         ctrlTd.appendChild(ctrlWrap);
         grpTr.appendChild(ctrlTd);
 
-        grpTr.appendChild(el('td', 'num mono tabular', fmtAmount(fromSats(grp.totalSats), 8)));
+        grpTr.appendChild(el('td', 'num mono tabular cc-col-amt', fmtAmount(fromSats(grp.totalSats), 8)));
 
-        const lblTd = document.createElement('td');
+        const lblTd = el('td', 'cc-col-label');
         if (grp.label) {
+          lblTd.title = grp.label;
           lblTd.appendChild(el('span', 'addr-label', grp.label));
         } else {
           lblTd.appendChild(el('span', 'cc-no-label', '(no label)'));
         }
         grpTr.appendChild(lblTd);
 
-        const addrTd = document.createElement('td');
+        const addrTd = el('td', 'cc-col-addr');
         const internal = isInternalAddress(grp.address);
-        const addrSpan = el('span', `mono ${internal ? 'status-ok' : ''}`, grp.address);
+        const addrSpan = el('span', `mono cc-addr-text ${internal ? 'status-ok' : ''}`, grp.address);
         addrSpan.title = `${grp.address} — Right-click to copy`;
         if (grp.address && !grp.address.startsWith('(')) {
           addrSpan.dataset.copyAddress = grp.address;
@@ -1753,6 +1767,7 @@
   function openCoinControlModal() {
     const cc = state.coinControl;
     cc.draftKeys = new Set(cc.selectedKeys);
+    cc.expandedAddresses.clear();
     if ($('cc-search')) $('cc-search').value = cc.search || '';
     if ($('cc-sort')) $('cc-sort').value = cc.sort || 'amount-desc';
     if ($('cc-mode-tree')) $('cc-mode-tree').checked = (cc.viewMode || 'tree') === 'tree';
