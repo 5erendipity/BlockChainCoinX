@@ -2133,6 +2133,225 @@ code {
   flex: 1;
 }
 
+/* Console Sub-Tabs & blockchaincoinx.conf Editor */
+.console-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  margin-bottom: 14px;
+}
+
+.conf-panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.conf-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.conf-dirty-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--caution);
+  background: var(--caution-soft);
+  border: 1px solid var(--caution-border);
+  border-radius: 4px;
+  padding: 1px 7px;
+}
+
+.conf-snippets-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 16px;
+  background: rgba(255, 255, 255, 0.015);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.conf-editor-wrap {
+  padding: 14px 16px;
+  background: #0b0d0f;
+}
+
+.conf-textarea {
+  width: 100%;
+  min-height: 360px;
+  max-height: calc(100vh - 340px);
+  resize: vertical;
+  background: #0d1013;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  tab-size: 2;
+}
+
+.conf-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.conf-footer-bar {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+/* Coin Control Tree Mode & Mode Radio Toggle */
+.cc-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cc-radio-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cc-radio-label input[type="radio"] {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.cc-radio-label:has(input:checked) {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.cc-col-tree-check {
+  width: 96px;
+  white-space: nowrap;
+}
+
+.cc-tree-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: middle;
+}
+
+.cc-tree-ctrl.is-child {
+  padding-left: 22px;
+}
+
+.cc-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cc-expand-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.cc-group-count {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.cc-row.is-group {
+  background: rgba(255, 255, 255, 0.018);
+  font-weight: 500;
+}
+
+.cc-row.is-group.is-selected {
+  background: rgba(20, 184, 166, 0.12);
+}
+
+.cc-row.is-child {
+  background: rgba(0, 0, 0, 0.14);
+}
+
+.cc-row.is-child.is-selected {
+  background: rgba(20, 184, 166, 0.09);
+}
+
+.cc-no-label {
+  color: var(--text-muted);
+  font-style: italic;
+  font-size: 12px;
+}
+
+.cc-child-outpoint {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+/* Global Right-Click Address Context Menu */
+.context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 184px;
+  padding: 5px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.context-menu[hidden] {
+  display: none;
+}
+
+.context-menu-item {
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.context-menu-item:hover,
+.context-menu-item:focus-visible {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  outline: none;
+}
+
 .mobile-only {
   display: none;
 }

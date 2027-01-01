@@ -735,6 +735,103 @@ async function main() {
       return;
     }
 
+    if (urlPath === '/api/config/read') {
+      try {
+        if (!fs.existsSync(confPath)) {
+          sendJson(res, 200, {
+            ok: true,
+            path: confPath,
+            exists: false,
+            content: '',
+            canAutoRestart: false,
+          });
+          return;
+        }
+        const stat = fs.statSync(confPath);
+        if (stat.size > 64 * 1024) {
+          sendJson(res, 500, { error: 'blockchaincoinx.conf exceeds the 64 KB editor limit.' });
+          return;
+        }
+        let rawText = fs.readFileSync(confPath, 'utf8');
+        if (rawText.charCodeAt(0) === 0xfeff) rawText = rawText.slice(1);
+        rawText = rawText.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        sendJson(res, 200, {
+          ok: true,
+          path: confPath,
+          exists: true,
+          content: rawText,
+          canAutoRestart: false,
+        });
+      } catch (err) {
+        sendJson(res, 500, { error: `Unable to read blockchaincoinx.conf: ${err.message}` });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/config/write') {
+      const content = body.content;
+      if (typeof content !== 'string') {
+        sendJson(res, 400, { error: 'Config content must be a string.' });
+        return;
+      }
+      let normalized = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(normalized)) {
+        sendJson(res, 400, { error: 'Config contains invalid control characters.' });
+        return;
+      }
+      if (normalized && !normalized.endsWith('\n')) normalized += '\n';
+      const rawBuf = Buffer.from(normalized, 'utf8');
+      if (rawBuf.length > 64 * 1024) {
+        sendJson(res, 400, { error: 'Config file content exceeds 64 KB limit.' });
+        return;
+      }
+      try {
+        fs.mkdirSync(path.dirname(confPath), { recursive: true });
+        if (fs.existsSync(confPath)) {
+          const bakPath = `${confPath}.bak`;
+          fs.copyFileSync(confPath, bakPath);
+          if (process.platform !== 'win32') fs.chmodSync(bakPath, 0o600);
+        }
+        const tmpPath = `${confPath}.tmp`;
+        fs.writeFileSync(tmpPath, rawBuf);
+        if (process.platform !== 'win32') fs.chmodSync(tmpPath, 0o600);
+        fs.renameSync(tmpPath, confPath);
+        if (process.platform !== 'win32') fs.chmodSync(confPath, 0o600);
+        sendJson(res, 200, {
+          ok: true,
+          path: confPath,
+          bytesWritten: rawBuf.length,
+          message: 'Saved blockchaincoinx.conf cleanly (previous copy backed up to .bak).',
+        });
+      } catch (err) {
+        sendJson(res, 500, { error: `Failed to save blockchaincoinx.conf: ${err.message}` });
+      }
+      return;
+    }
+
+    if (urlPath === '/api/restart') {
+      if (body.confirm !== true) {
+        sendJson(res, 400, { error: 'Explicit confirm: true required for safe restart.' });
+        return;
+      }
+      try {
+        await rpcCall(rpcPort, authHeader, 'stop', []);
+      } catch (err) {
+        sendJson(res, 502, { error: err.message });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        restarting: false,
+        manualRelaunch: true,
+        message: 'Daemon stopped cleanly after flushing wallet.dat & LevelDB. Reopen PhoeniX via launch-phoenix.bat to start with the updated blockchaincoinx.conf.',
+      });
+      setTimeout(() => {
+        server.close(() => process.exit(0));
+      }, 600);
+      return;
+    }
+
     if (urlPath === '/api/shutdown') {
       if (body.confirm !== true) {
         sendJson(res, 400, { error: 'Explicit confirm: true required for safe shutdown.' });

@@ -58,6 +58,27 @@
     txFilter: 'all',
     txSearch: '',
     utxoSearch: '',
+    utxoSort: 'maturity-desc',
+    consoleTab: 'rpc',
+    conf: {
+      loaded: false,
+      path: '',
+      originalContent: '',
+      dirty: false,
+      canAutoRestart: true,
+      pendingSaveBeforeRestart: false,
+      previewContent:
+        '# BlockChainCoinX (XCCX) PhoeniX Configuration\n' +
+        '# Changes take effect after clicking Save & Safe Restart.\n\n' +
+        'staking=1\n' +
+        'listen=1\n' +
+        'maxconnections=32\n' +
+        'addnode=139.180.174.204:33110\n',
+    },
+    contextMenu: {
+      address: '',
+      txid: '',
+    },
     selectedQrAddress: null,
     selectedSmsgPeer: null,
     smsgComposingNew: false,
@@ -66,6 +87,9 @@
     coinControl: {
       selectedKeys: new Set(),
       draftKeys: new Set(),
+      expandedAddresses: new Set(),
+      expandedInitialized: false,
+      viewMode: 'tree',
       changeAddress: '',
       search: '',
       sort: 'amount-desc',
@@ -277,7 +301,8 @@
     const label = getAddressLabel(address);
     const btn = el('button', `addr-btn ${internal ? 'is-internal' : 'is-external'}`);
     btn.type = 'button';
-    btn.title = `${address} (${internal ? 'Internal wallet address' : 'External address'}) — Click to edit label`;
+    btn.dataset.copyAddress = address;
+    btn.title = `${address} (${internal ? 'Internal wallet address' : 'External address'}) — Click to edit label · Right-click to copy`;
 
     if (label) {
       btn.appendChild(el('span', 'addr-label', label));
@@ -719,13 +744,14 @@
       BWebWaLSeedNode222222222222222222222: 'WebWaL Seed Node',
     };
     state.receivedAddresses = [
-      { address: 'BPhxVaultMain11111111111111111111111', account: 'Cold Storage Vault', amount: 25000.0 },
+      { address: 'BPhxVaultMain11111111111111111111111', account: 'Cold Storage Vault', amount: 22500.0 },
+      { address: 'BStakingSplit33333333333333333333333', account: '', amount: 2512.5 },
     ];
     state.utxos = [
       { address: 'BPhxVaultMain11111111111111111111111', txid: 'a4f1e29d0b1c8844aa2299cc77110055aa44332211ffeeddccbbaa9988776655', vout: 0, confirmations: 4820, blocktime: nowSec - 86400 * 3, amount: 12500.0 },
       { address: 'BPhxVaultMain11111111111111111111111', txid: 'b8c2d41e9a3f7712bb3388dd66221144bb55443322eeddccbbaa998877665544', vout: 1, confirmations: 4105, blocktime: nowSec - 86400 * 2 - 43200, amount: 10000.0 },
-      { address: 'BPhxVaultMain11111111111111111111111', txid: 'd9e4f50112ab6677cc4499ee55332211cc66554433ddccbbaa99887766554433', vout: 0, confirmations: 312, blocktime: nowSec - 37440, amount: 2500.0 },
-      { address: 'BPhxVaultMain11111111111111111111111', txid: 'e1f2a30456cd7788dd5500ff44221100dd77665544ccbbaa9988776655443322', vout: 2, confirmations: 18, blocktime: nowSec - 2160, amount: 12.5 },
+      { address: 'BStakingSplit33333333333333333333333', txid: 'd9e4f50112ab6677cc4499ee55332211cc66554433ddccbbaa99887766554433', vout: 0, confirmations: 312, blocktime: nowSec - 37440, amount: 2500.0 },
+      { address: 'BStakingSplit33333333333333333333333', txid: 'e1f2a30456cd7788dd5500ff44221100dd77665544ccbbaa9988776655443322', vout: 2, confirmations: 18, blocktime: nowSec - 2160, amount: 12.5 },
     ];
     state.transactions = [
       { category: 'receive', address: 'BPhxVaultMain11111111111111111111111', txid: '0a1b2c3d44556677889900aabbccddeeff11223344556677889900aabbccddee', time: nowSec - 18, confirmations: 0, amount: 50.0 },
@@ -1338,11 +1364,43 @@
     if (changeAddrRow) {
       const ca = (cc.changeAddress || '').trim();
       changeAddrRow.hidden = !ca;
-      if (ca) $('send-cc-change-addr').textContent = ca;
+      if (ca) {
+        const elAddr = $('send-cc-change-addr');
+        elAddr.textContent = ca;
+        elAddr.dataset.copyAddress = ca;
+      }
     }
   }
 
-  function getFilteredSortedCoinControlUtxos() {
+  function getUtxoTimestamp(u) {
+    if (!u) return 0;
+    return Number(u.blocktime || u.time || (u.txid && state.txTimeCache[u.txid]) || 0);
+  }
+
+  function compareUtxosBySort(a, b, sortMode, nowSec) {
+    const amtA = Number(a.amount || 0);
+    const amtB = Number(b.amount || 0);
+    const confA = Number(a.confirmations || 0);
+    const confB = Number(b.confirmations || 0);
+    if (sortMode === 'maturity-desc' || sortMode === 'maturity-asc') {
+      const mA = getUtxoStakeMaturity(a, nowSec);
+      const mB = getUtxoStakeMaturity(b, nowSec);
+      const tierA = mA.mature ? 2 : mA.unconfirmed ? 0 : 1;
+      const tierB = mB.mature ? 2 : mB.unconfirmed ? 0 : 1;
+      const dir = sortMode === 'maturity-asc' ? 1 : -1;
+      if (tierA !== tierB) return (tierA - tierB) * dir;
+      if (mA.progress !== mB.progress) return (mA.progress - mB.progress) * dir;
+      if (confA !== confB) return (confA - confB) * dir;
+      return amtB - amtA;
+    }
+    if (sortMode === 'amount-asc') return amtA - amtB || confB - confA;
+    if (sortMode === 'confs-desc') return confB - confA || amtB - amtA;
+    if (sortMode === 'confs-asc') return confA - confB || amtB - amtA;
+    return amtB - amtA || confB - confA;
+  }
+
+  function getFilteredSortedCoinControlUtxos(nowSec) {
+    const now = typeof nowSec === 'number' ? nowSec : Math.floor(Date.now() / 1000);
     const q = (state.coinControl.search || '').trim().toLowerCase();
     const sortMode = state.coinControl.sort || 'amount-desc';
     const list = state.utxos.filter((u) => {
@@ -1351,21 +1409,21 @@
       const lbl = getAddressLabel(u.address || '');
       return `${u.address || ''} ${lbl} ${u.txid || ''}:${u.vout}`.toLowerCase().includes(q);
     });
-    list.sort((a, b) => {
-      const amtA = Number(a.amount || 0);
-      const amtB = Number(b.amount || 0);
-      const confA = Number(a.confirmations || 0);
-      const confB = Number(b.confirmations || 0);
-      if (sortMode === 'amount-asc') return amtA - amtB || confB - confA;
-      if (sortMode === 'confs-desc') return confB - confA || amtB - amtA;
-      if (sortMode === 'confs-asc') return confA - confB || amtB - amtA;
-      return amtB - amtA || confB - confA;
-    });
+    list.sort((a, b) => compareUtxosBySort(a, b, sortMode, now));
     return list;
+  }
+
+  function formatUtxoDateShort(u, stakeMat) {
+    const ts = getUtxoTimestamp(u);
+    if (ts > 0) return fmtTimestamp(ts);
+    if (stakeMat && stakeMat.unconfirmed) return 'Pending';
+    if (stakeMat && stakeMat.progress > 0) return `~${fmtShortAge(stakeMat.progress)} ago`;
+    return '—';
   }
 
   function renderCoinControlModal() {
     const cc = state.coinControl;
+    const nowSec = Math.floor(Date.now() / 1000);
     const sendAmt = $('send-amount') ? Number($('send-amount').value) : 0;
     const plan = computeCoinControlPlan(cc.draftKeys, sendAmt);
 
@@ -1398,7 +1456,7 @@
       changeSubEl.className = 'metric-sub mono tabular';
     }
 
-    const visible = getFilteredSortedCoinControlUtxos();
+    const visible = getFilteredSortedCoinControlUtxos(nowSec);
     const tbody = $('cc-utxo-tbody');
     clearNode(tbody);
 
@@ -1418,13 +1476,217 @@
         'empty-cell',
         state.utxos.length ? 'No UTXOs match your filter.' : 'No spendable UTXOs found in wallet.'
       );
-      td.colSpan = 6;
+      td.colSpan = 7;
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
     }
 
-    const nowSec = Math.floor(Date.now() / 1000);
+    const viewMode = cc.viewMode || 'tree';
+
+    if (viewMode === 'tree') {
+      const groupMap = new Map();
+      visible.forEach((u) => {
+        const addr = u.address || '(no address)';
+        let grp = groupMap.get(addr);
+        if (!grp) {
+          grp = {
+            address: addr,
+            label: getAddressLabel(addr),
+            utxos: [],
+            totalSats: 0,
+            matureCount: 0,
+            minProgress: Infinity,
+            maxProgress: 0,
+            maxConfs: 0,
+            minConfs: Infinity,
+          };
+          groupMap.set(addr, grp);
+        }
+        const mat = getUtxoStakeMaturity(u, nowSec);
+        const confs = Number(u.confirmations || 0);
+        grp.utxos.push({ u, mat });
+        grp.totalSats += toSats(u.amount);
+        if (mat.mature) grp.matureCount += 1;
+        if (mat.progress < grp.minProgress) grp.minProgress = mat.progress;
+        if (mat.progress > grp.maxProgress) grp.maxProgress = mat.progress;
+        if (confs > grp.maxConfs) grp.maxConfs = confs;
+        if (confs < grp.minConfs) grp.minConfs = confs;
+      });
+
+      const groups = Array.from(groupMap.values());
+      const sortMode = cc.sort || 'amount-desc';
+      groups.sort((a, b) => {
+        if (sortMode === 'amount-asc') return a.totalSats - b.totalSats;
+        if (sortMode === 'maturity-desc') return b.maxProgress - a.maxProgress || b.totalSats - a.totalSats;
+        if (sortMode === 'maturity-asc') return a.minProgress - b.minProgress || b.totalSats - a.totalSats;
+        if (sortMode === 'confs-desc') return b.maxConfs - a.maxConfs || b.totalSats - a.totalSats;
+        if (sortMode === 'confs-asc') return a.minConfs - b.minConfs || b.totalSats - a.totalSats;
+        return b.totalSats - a.totalSats;
+      });
+
+      // Expand top address group automatically on initial open (matches Qt Coin Control UX)
+      if (!cc.expandedInitialized && groups.length > 0) {
+        cc.expandedAddresses.add(groups[0].address);
+        cc.expandedInitialized = true;
+      }
+
+      groups.forEach((grp) => {
+        const isExpanded = cc.expandedAddresses.has(grp.address);
+        const selectedCount = grp.utxos.reduce(
+          (acc, item) => acc + (cc.draftKeys.has(utxoOutpointKey(item.u)) ? 1 : 0),
+          0
+        );
+        const allSelected = selectedCount === grp.utxos.length && grp.utxos.length > 0;
+        const someSelected = selectedCount > 0 && !allSelected;
+
+        const grpTr = el('tr', `cc-row is-group${allSelected || someSelected ? ' is-selected' : ''}`);
+        if (grp.address && !grp.address.startsWith('(')) {
+          grpTr.dataset.copyAddress = grp.address;
+        }
+
+        const ctrlTd = el('td', 'cc-col-tree-check');
+        const ctrlWrap = el('span', 'cc-tree-ctrl');
+
+        const expBtn = el('button', 'cc-expand-btn', isExpanded ? '▾' : '▸');
+        expBtn.type = 'button';
+        expBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+        expBtn.setAttribute('aria-label', `${isExpanded ? 'Collapse' : 'Expand'} ${grp.address}`);
+        expBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (cc.expandedAddresses.has(grp.address)) cc.expandedAddresses.delete(grp.address);
+          else cc.expandedAddresses.add(grp.address);
+          renderCoinControlModal();
+        });
+        ctrlWrap.appendChild(expBtn);
+
+        const grpChk = document.createElement('input');
+        grpChk.type = 'checkbox';
+        grpChk.checked = allSelected;
+        grpChk.indeterminate = someSelected;
+        grpChk.setAttribute('aria-label', `Select all ${grp.utxos.length} outputs for ${grp.address}`);
+        grpChk.addEventListener('click', (e) => e.stopPropagation());
+        grpChk.addEventListener('change', () => {
+          grp.utxos.forEach(({ u }) => {
+            const k = utxoOutpointKey(u);
+            if (grpChk.checked) cc.draftKeys.add(k);
+            else cc.draftKeys.delete(k);
+          });
+          renderCoinControlModal();
+        });
+        ctrlWrap.appendChild(grpChk);
+        ctrlWrap.appendChild(el('span', 'cc-group-count mono tabular', `(${grp.utxos.length})`));
+        ctrlTd.appendChild(ctrlWrap);
+        grpTr.appendChild(ctrlTd);
+
+        grpTr.appendChild(el('td', 'num mono tabular', fmtAmount(fromSats(grp.totalSats), 8)));
+
+        const lblTd = document.createElement('td');
+        if (grp.label) {
+          lblTd.appendChild(el('span', 'addr-label', grp.label));
+        } else {
+          lblTd.appendChild(el('span', 'cc-no-label', '(no label)'));
+        }
+        grpTr.appendChild(lblTd);
+
+        const addrTd = document.createElement('td');
+        const internal = isInternalAddress(grp.address);
+        const addrSpan = el('span', `mono ${internal ? 'status-ok' : ''}`, grp.address);
+        addrSpan.title = `${grp.address} — Right-click to copy`;
+        if (grp.address && !grp.address.startsWith('(')) {
+          addrSpan.dataset.copyAddress = grp.address;
+        }
+        addrTd.appendChild(addrSpan);
+        grpTr.appendChild(addrTd);
+
+        grpTr.appendChild(el('td', 'meta-text', ''));
+        grpTr.appendChild(el('td', 'num meta-text', ''));
+
+        const matTd = document.createElement('td');
+        const matWrap = el('span', 'maturity-cell');
+        const allMature = grp.matureCount === grp.utxos.length;
+        const grpProg = allMature ? STAKE_MIN_AGE_SEC : grp.minProgress === Infinity ? 0 : grp.minProgress;
+        const grpTip = allMature
+          ? `All ${grp.utxos.length} UTXOs stake-ready`
+          : `${grp.matureCount} of ${grp.utxos.length} UTXOs stake-ready (60m min stake age)`;
+        matWrap.title = grpTip;
+        matWrap.appendChild(createMaturityPinwheel(grpProg, STAKE_MIN_AGE_SEC, grpTip));
+        matWrap.appendChild(
+          el(
+            'span',
+            allMature ? 'status-ok' : grp.matureCount > 0 ? 'status-warn' : 'status-caution',
+            allMature ? 'Stake-ready' : `${grp.matureCount}/${grp.utxos.length} ready`
+          )
+        );
+        matTd.appendChild(matWrap);
+        grpTr.appendChild(matTd);
+
+        grpTr.addEventListener('click', () => {
+          if (cc.expandedAddresses.has(grp.address)) cc.expandedAddresses.delete(grp.address);
+          else cc.expandedAddresses.add(grp.address);
+          renderCoinControlModal();
+        });
+
+        tbody.appendChild(grpTr);
+
+        if (isExpanded) {
+          grp.utxos.forEach(({ u, mat }) => {
+            const key = utxoOutpointKey(u);
+            const selected = cc.draftKeys.has(key);
+            const confs = Number(u.confirmations || 0);
+
+            const childTr = el('tr', `cc-row is-child${selected ? ' is-selected' : ''}`);
+            if (u.address) childTr.dataset.copyAddress = u.address;
+            if (u.txid) childTr.dataset.copyTxid = u.txid;
+
+            const cChkTd = el('td', 'cc-col-tree-check');
+            const cWrap = el('span', 'cc-tree-ctrl is-child');
+            const chk = document.createElement('input');
+            chk.type = 'checkbox';
+            chk.checked = selected;
+            chk.setAttribute('aria-label', `Select UTXO ${shortHash(u.txid, 8, 6)}:${u.vout}`);
+            chk.addEventListener('click', (e) => e.stopPropagation());
+            chk.addEventListener('change', () => {
+              if (chk.checked) cc.draftKeys.add(key);
+              else cc.draftKeys.delete(key);
+              renderCoinControlModal();
+            });
+            cWrap.appendChild(chk);
+            cChkTd.appendChild(cWrap);
+            childTr.appendChild(cChkTd);
+
+            childTr.appendChild(el('td', 'num mono tabular', fmtAmount(Number(u.amount || 0), 8)));
+            childTr.appendChild(el('td', '', ''));
+
+            const outTd = el('td', 'mono cc-child-outpoint', `${shortHash(u.txid || '', 12, 8)}:${u.vout}`);
+            outTd.title = `${u.txid}:${u.vout} — Right-click to copy address or txid`;
+            childTr.appendChild(outTd);
+
+            childTr.appendChild(el('td', 'mono tabular', formatUtxoDateShort(u, mat)));
+            childTr.appendChild(el('td', 'num mono tabular', fmtInt(confs)));
+
+            const cMatTd = document.createElement('td');
+            const cMatWrap = el('span', 'maturity-cell');
+            cMatWrap.title = mat.tooltip;
+            cMatWrap.appendChild(createMaturityPinwheel(mat.progress, mat.target, mat.tooltip));
+            cMatWrap.appendChild(el('span', mat.statusClass, mat.label));
+            cMatTd.appendChild(cMatWrap);
+            childTr.appendChild(cMatTd);
+
+            childTr.addEventListener('click', () => {
+              if (cc.draftKeys.has(key)) cc.draftKeys.delete(key);
+              else cc.draftKeys.add(key);
+              renderCoinControlModal();
+            });
+
+            tbody.appendChild(childTr);
+          });
+        }
+      });
+      return;
+    }
+
+    // List mode (flat individual UTXOs)
     visible.slice(0, 400).forEach((u) => {
       const key = utxoOutpointKey(u);
       const selected = cc.draftKeys.has(key);
@@ -1432,7 +1694,10 @@
       const stakeMat = getUtxoStakeMaturity(u, nowSec);
 
       const tr = el('tr', `cc-row${selected ? ' is-selected' : ''}`);
-      const chkTd = el('td', 'cc-col-check');
+      if (u.address) tr.dataset.copyAddress = u.address;
+      if (u.txid) tr.dataset.copyTxid = u.txid;
+
+      const chkTd = el('td', 'cc-col-tree-check');
       const chk = document.createElement('input');
       chk.type = 'checkbox';
       chk.checked = selected;
@@ -1446,22 +1711,27 @@
       chkTd.appendChild(chk);
       tr.appendChild(chkTd);
 
-      const addrTd = document.createElement('td');
+      tr.appendChild(el('td', 'num mono tabular', fmtAmount(Number(u.amount || 0), 8)));
+
       const lbl = getAddressLabel(u.address || '');
+      const lblTd = document.createElement('td');
+      if (lbl) lblTd.appendChild(el('span', 'addr-label', lbl));
+      else lblTd.appendChild(el('span', 'cc-no-label', '(no label)'));
+      tr.appendChild(lblTd);
+
+      const addrTd = document.createElement('td');
       const addrWrap = el('div', 'addr-cell');
-      if (lbl) addrWrap.appendChild(el('span', 'addr-label', lbl));
       addrWrap.appendChild(
-        el('span', `mono ${isInternalAddress(u.address || '') ? 'status-ok' : ''}`, shortHash(u.address || '', 12, 8))
+        el('span', `mono ${isInternalAddress(u.address || '') ? 'status-ok' : ''}`, shortHash(u.address || '', 14, 10))
       );
-      addrTd.title = u.address || '';
+      addrWrap.appendChild(el('span', 'addr-hash-sub mono', `${shortHash(u.txid || '', 8, 6)}:${u.vout}`));
+      addrTd.title = `${u.address || ''} · ${u.txid}:${u.vout} — Right-click to copy`;
       addrTd.appendChild(addrWrap);
       tr.appendChild(addrTd);
 
-      const outTd = el('td', 'mono', `${shortHash(u.txid || '', 10, 6)}:${u.vout}`);
-      outTd.title = `${u.txid}:${u.vout}`;
-      tr.appendChild(outTd);
-
+      tr.appendChild(el('td', 'mono tabular', formatUtxoDateShort(u, stakeMat)));
       tr.appendChild(el('td', 'num mono tabular', fmtInt(confs)));
+
       const matTd = document.createElement('td');
       const matWrap = el('span', 'maturity-cell');
       matWrap.title = stakeMat.tooltip;
@@ -1469,7 +1739,6 @@
       matWrap.appendChild(el('span', stakeMat.statusClass, stakeMat.label));
       matTd.appendChild(matWrap);
       tr.appendChild(matTd);
-      tr.appendChild(el('td', 'num mono tabular', fmtAmount(Number(u.amount || 0), 8)));
 
       tr.addEventListener('click', () => {
         if (cc.draftKeys.has(key)) cc.draftKeys.delete(key);
@@ -1486,6 +1755,8 @@
     cc.draftKeys = new Set(cc.selectedKeys);
     if ($('cc-search')) $('cc-search').value = cc.search || '';
     if ($('cc-sort')) $('cc-sort').value = cc.sort || 'amount-desc';
+    if ($('cc-mode-tree')) $('cc-mode-tree').checked = (cc.viewMode || 'tree') === 'tree';
+    if ($('cc-mode-list')) $('cc-mode-list').checked = cc.viewMode === 'list';
     if ($('cc-change-addr')) $('cc-change-addr').value = cc.changeAddress || '';
     renderCoinControlModal();
     openModal('modal-coin-control');
@@ -1942,7 +2213,9 @@
       stage.appendChild(el('div', 'qr-empty', 'QR encoding unavailable for this address length.'));
     }
     const lbl = getAddressLabel(address);
-    $('qr-address-text').textContent = lbl ? `${lbl} · ${address}` : address;
+    const qrAddrEl = $('qr-address-text');
+    qrAddrEl.textContent = lbl ? `${lbl} · ${address}` : address;
+    qrAddrEl.dataset.copyAddress = address;
     $('btn-copy-qr-addr').disabled = false;
   }
 
@@ -2028,12 +2301,14 @@
     $('stk-utxo-count').textContent = fmtInt(state.utxos.length);
     $('stk-utxo-total').textContent = `Total ${fmtAmount(utxoTotal, 4)} XCCX`;
 
+    const nowSec = Math.floor(Date.now() / 1000);
     const q = state.utxoSearch.trim().toLowerCase();
     const list = state.utxos.filter((u) => {
       if (!q) return true;
       const lbl = getAddressLabel(u.address || '');
       return `${u.address || ''} ${lbl} ${u.txid || ''}`.toLowerCase().includes(q);
     });
+    list.sort((a, b) => compareUtxosBySort(a, b, state.utxoSort || 'maturity-desc', nowSec));
 
     const tbody = $('utxo-tbody');
     clearNode(tbody);
@@ -2046,9 +2321,10 @@
       return;
     }
 
-    const nowSec = Math.floor(Date.now() / 1000);
     list.slice(0, 250).forEach((u) => {
       const tr = document.createElement('tr');
+      if (u.address) tr.dataset.copyAddress = u.address;
+      if (u.txid) tr.dataset.copyTxid = u.txid;
       const confs = Number(u.confirmations || 0);
       const stakeMat = getUtxoStakeMaturity(u, nowSec);
       const addrTd = document.createElement('td');
@@ -3280,6 +3556,22 @@
         renderCoinControlModal();
       });
     }
+    if ($('cc-mode-tree')) {
+      $('cc-mode-tree').addEventListener('change', () => {
+        if ($('cc-mode-tree').checked) {
+          state.coinControl.viewMode = 'tree';
+          renderCoinControlModal();
+        }
+      });
+    }
+    if ($('cc-mode-list')) {
+      $('cc-mode-list').addEventListener('change', () => {
+        if ($('cc-mode-list').checked) {
+          state.coinControl.viewMode = 'list';
+          renderCoinControlModal();
+        }
+      });
+    }
     if ($('cc-check-all')) {
       $('cc-check-all').addEventListener('change', (e) => {
         const visible = getFilteredSortedCoinControlUtxos();
@@ -3291,11 +3583,16 @@
         renderCoinControlModal();
       });
     }
-    if ($('btn-cc-select-all')) {
-      $('btn-cc-select-all').addEventListener('click', () => {
-        getFilteredSortedCoinControlUtxos().forEach((u) =>
-          state.coinControl.draftKeys.add(utxoOutpointKey(u))
-        );
+    if ($('btn-cc-toggle-all')) {
+      $('btn-cc-toggle-all').addEventListener('click', () => {
+        const visible = getFilteredSortedCoinControlUtxos();
+        const allSelected =
+          visible.length > 0 && visible.every((u) => state.coinControl.draftKeys.has(utxoOutpointKey(u)));
+        if (allSelected) {
+          visible.forEach((u) => state.coinControl.draftKeys.delete(utxoOutpointKey(u)));
+        } else {
+          visible.forEach((u) => state.coinControl.draftKeys.add(utxoOutpointKey(u)));
+        }
         renderCoinControlModal();
       });
     }
@@ -3303,17 +3600,11 @@
       $('btn-cc-select-mature').addEventListener('click', () => {
         const nowSec = Math.floor(Date.now() / 1000);
         state.coinControl.draftKeys.clear();
-        getFilteredSortedCoinControlUtxos().forEach((u) => {
+        getFilteredSortedCoinControlUtxos(nowSec).forEach((u) => {
           if (getUtxoStakeMaturity(u, nowSec).mature) {
             state.coinControl.draftKeys.add(utxoOutpointKey(u));
           }
         });
-        renderCoinControlModal();
-      });
-    }
-    if ($('btn-cc-select-none')) {
-      $('btn-cc-select-none').addEventListener('click', () => {
-        state.coinControl.draftKeys.clear();
         renderCoinControlModal();
       });
     }
@@ -3648,6 +3939,309 @@
       state.utxoSearch = e.target.value || '';
       renderStakingView();
     });
+
+    if ($('utxo-sort')) {
+      $('utxo-sort').addEventListener('change', (e) => {
+        state.utxoSort = e.target.value || 'maturity-desc';
+        renderStakingView();
+      });
+    }
+
+    // Console sub-tabs (RPC Console <-> blockchaincoinx.conf Editor)
+    function updateConfDirtyUi() {
+      const editor = $('conf-editor');
+      const dirty = Boolean(editor && editor.value !== state.conf.originalContent);
+      state.conf.dirty = dirty;
+      const badge = $('conf-dirty-badge');
+      if (badge) badge.hidden = !dirty;
+    }
+
+    async function loadConfigEditor(force) {
+      if (state.conf.loaded && !force) return;
+      const pathEl = $('conf-file-path');
+      const editor = $('conf-editor');
+      const statusEl = $('conf-status-hint');
+      if (pathEl) pathEl.textContent = 'Loading blockchaincoinx.conf…';
+
+      if (state.previewMode) {
+        state.conf.loaded = true;
+        state.conf.path = 'E:\\PhoeniX\\xccx-phoenix\\blockchaincoinx.conf (Preview)';
+        state.conf.originalContent = state.conf.previewContent;
+        state.conf.canAutoRestart = true;
+        if (pathEl) pathEl.textContent = state.conf.path;
+        if (editor) editor.value = state.conf.originalContent;
+        if (statusEl) {
+          statusEl.textContent =
+            'Preview mode: edits save in memory. On your USB wallet, saves atomically with a .bak backup copy.';
+        }
+        updateConfDirtyUi();
+        return;
+      }
+
+      try {
+        const res = await apiPost('/api/config/read', {});
+        state.conf.loaded = true;
+        state.conf.path = String(res.path || 'blockchaincoinx.conf');
+        state.conf.originalContent = typeof res.content === 'string' ? res.content : '';
+        state.conf.canAutoRestart = res.canAutoRestart !== false;
+        if (pathEl) {
+          pathEl.textContent = res.exists
+            ? state.conf.path
+            : `${state.conf.path} (new file — will be created on Save)`;
+        }
+        if (editor) editor.value = state.conf.originalContent;
+        if (statusEl) {
+          statusEl.textContent = state.conf.canAutoRestart
+            ? 'Saves atomically with a .bak backup. Click Save & Safe Restart to flush wallet.dat & LevelDB and relaunch automatically.'
+            : 'Saves atomically with a .bak backup. Safe Restart flushes & stops the daemon cleanly so you can relaunch via launch-phoenix.bat.';
+        }
+        updateConfDirtyUi();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to read blockchaincoinx.conf.';
+        if (pathEl) pathEl.textContent = msg;
+        showToast(msg, 'err');
+      }
+    }
+
+    async function saveConfigEditor() {
+      const editor = $('conf-editor');
+      if (!editor) return false;
+      const content = editor.value;
+      const saveBtn = $('btn-conf-save');
+      if (saveBtn) saveBtn.disabled = true;
+
+      try {
+        if (state.previewMode) {
+          state.conf.previewContent = content;
+          state.conf.originalContent = content;
+          updateConfDirtyUi();
+          showToast('Preview: saved blockchaincoinx.conf.', 'ok');
+          return true;
+        }
+        const res = await apiPost('/api/config/write', { content });
+        state.conf.originalContent = content;
+        updateConfDirtyUi();
+        const statusEl = $('conf-status-hint');
+        if (statusEl) {
+          statusEl.textContent = `${res.message || 'Saved blockchaincoinx.conf.'} Click Safe Restart to apply changes.`;
+        }
+        showToast(res.message || 'Saved blockchaincoinx.conf.', 'ok');
+        return true;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to save blockchaincoinx.conf.', 'err');
+        return false;
+      } finally {
+        if (saveBtn) saveBtn.disabled = false;
+      }
+    }
+
+    function openSafeRestartModal(saveFirst) {
+      state.conf.pendingSaveBeforeRestart = Boolean(saveFirst);
+      const summary = $('restart-modal-summary');
+      const btn = $('btn-confirm-restart');
+      if (summary) {
+        summary.textContent = saveFirst
+          ? state.conf.canAutoRestart
+            ? 'PhoeniX will save blockchaincoinx.conf (with a .bak backup), flush wallet.dat & LevelDB cleanly, wait for the daemon to exit, and relaunch automatically.'
+            : 'PhoeniX will save blockchaincoinx.conf (with a .bak backup) and flush & stop the daemon cleanly so you can relaunch via launch-phoenix.bat.'
+          : state.conf.canAutoRestart
+            ? 'PhoeniX will flush wallet.dat & LevelDB cleanly, wait for the daemon to exit, and relaunch automatically with your saved blockchaincoinx.conf.'
+            : 'PhoeniX will flush & stop the daemon cleanly so you can relaunch via launch-phoenix.bat.';
+      }
+      if (btn) {
+        btn.textContent = saveFirst ? 'Save & Restart Safely' : 'Confirm Safe Restart';
+      }
+      openModal('modal-confirm-restart');
+    }
+
+    document.querySelectorAll('[data-console-tab]').forEach((tabBtn) => {
+      tabBtn.addEventListener('click', () => {
+        const nextTab = tabBtn.dataset.consoleTab === 'conf' ? 'conf' : 'rpc';
+        state.consoleTab = nextTab;
+        document.querySelectorAll('[data-console-tab]').forEach((b) => {
+          const active = b.dataset.consoleTab === nextTab;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        if ($('console-pane-rpc')) $('console-pane-rpc').hidden = nextTab !== 'rpc';
+        if ($('console-pane-conf')) $('console-pane-conf').hidden = nextTab !== 'conf';
+        if (nextTab === 'conf') {
+          loadConfigEditor(false);
+        }
+      });
+    });
+
+    if ($('conf-editor')) {
+      $('conf-editor').addEventListener('input', () => updateConfDirtyUi());
+    }
+    if ($('btn-conf-reload')) {
+      $('btn-conf-reload').addEventListener('click', () => loadConfigEditor(true));
+    }
+    if ($('btn-conf-save')) {
+      $('btn-conf-save').addEventListener('click', () => saveConfigEditor());
+    }
+    if ($('btn-conf-save-restart')) {
+      $('btn-conf-save-restart').addEventListener('click', () => openSafeRestartModal(true));
+    }
+    if ($('btn-conf-restart-only')) {
+      $('btn-conf-restart-only').addEventListener('click', () => openSafeRestartModal(false));
+    }
+    document.querySelectorAll('[data-conf-snippet]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const snippet = chip.dataset.confSnippet || '';
+        const editor = $('conf-editor');
+        if (!snippet || !editor) return;
+        const cur = editor.value || '';
+        const prefix = cur.length > 0 && !cur.endsWith('\n') ? '\n' : '';
+        editor.value = `${cur}${prefix}${snippet}\n`;
+        updateConfDirtyUi();
+        editor.focus();
+        editor.selectionStart = editor.selectionEnd = editor.value.length;
+      });
+    });
+
+    if ($('btn-confirm-restart')) {
+      $('btn-confirm-restart').addEventListener('click', async () => {
+        const execBtn = $('btn-confirm-restart');
+        execBtn.disabled = true;
+        execBtn.textContent = 'Restarting…';
+        try {
+          if (state.conf.pendingSaveBeforeRestart) {
+            const ok = await saveConfigEditor();
+            if (!ok) {
+              execBtn.disabled = false;
+              execBtn.textContent = 'Save & Restart Safely';
+              return;
+            }
+          }
+          if (state.previewMode) {
+            closeModal('modal-confirm-restart');
+            showToast('Preview: Daemon flushed wallet.dat & relaunched with updated blockchaincoinx.conf.', 'ok');
+            execBtn.disabled = false;
+            execBtn.textContent = 'Confirm Safe Restart';
+            return;
+          }
+          const res = await apiPost('/api/restart', { confirm: true });
+          closeModal('modal-confirm-restart');
+          state.shuttingDown = true;
+          state.connected = false;
+          if (state.pollTimer) window.clearInterval(state.pollTimer);
+          $('sidebar-conn-state').textContent = res.manualRelaunch ? 'Stopped' : 'Restarting…';
+          $('connection-banner').hidden = false;
+          $('connection-banner-title').textContent = res.manualRelaunch
+            ? 'Daemon Stopped Safely — Reopen PhoeniX'
+            : 'Safe Restart In Progress — Do Not Unplug USB';
+          $('connection-banner-text').textContent =
+            res.message ||
+            'Flushing wallet.dat & LevelDB cleanly. A fresh PhoeniX wallet window will open automatically once the daemon restarts.';
+          showToast(res.message || 'Safe restart initiated.', 'ok');
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Safe restart failed.', 'err');
+        } finally {
+          execBtn.disabled = false;
+          execBtn.textContent = 'Confirm Safe Restart';
+        }
+      });
+    }
+
+    // Global Right-Click Context Menu for copying any XCCX address (and optional txid)
+    const ctxMenu = $('addr-context-menu');
+    const XCCX_ADDR_REGEX = /\b[BXx][1-9A-HJ-NP-Za-km-z]{25,36}\b/;
+
+    function hideAddressContextMenu() {
+      if (ctxMenu) ctxMenu.hidden = true;
+      state.contextMenu.address = '';
+      state.contextMenu.txid = '';
+    }
+
+    function extractAddressFromRightClickTarget(target) {
+      if (!target || !(target instanceof Element)) return { address: '', txid: '' };
+      // Let native copy/paste context menu work cleanly inside editable inputs/textareas
+      if (target.closest('input, textarea, [contenteditable="true"]')) {
+        return { address: '', txid: '' };
+      }
+      const addrNode = target.closest('[data-copy-address]');
+      const txNode = target.closest('[data-copy-txid]');
+      let address = addrNode ? String(addrNode.dataset.copyAddress || '').trim() : '';
+      const txid = txNode ? String(txNode.dataset.copyTxid || '').trim() : '';
+
+      if (!address) {
+        const sel = window.getSelection ? String(window.getSelection()).trim() : '';
+        const selMatch = sel.match(XCCX_ADDR_REGEX);
+        if (selMatch) {
+          address = selMatch[0];
+        } else {
+          const text = String(target.textContent || '');
+          if (text.length <= 256) {
+            const match = text.match(XCCX_ADDR_REGEX);
+            if (match) address = match[0];
+          }
+        }
+      }
+      return { address, txid };
+    }
+
+    document.addEventListener('contextmenu', (e) => {
+      if (!ctxMenu) return;
+      const found = extractAddressFromRightClickTarget(e.target);
+      if (!found.address && !found.txid) {
+        hideAddressContextMenu();
+        return;
+      }
+      e.preventDefault();
+      state.contextMenu.address = found.address;
+      state.contextMenu.txid = found.txid;
+
+      const copyAddrBtn = $('ctx-copy-address');
+      const editLblBtn = $('ctx-edit-label');
+      const copyTxBtn = $('ctx-copy-txid');
+      if (copyAddrBtn) copyAddrBtn.hidden = !found.address;
+      if (editLblBtn) editLblBtn.hidden = !found.address;
+      if (copyTxBtn) copyTxBtn.hidden = !found.txid;
+
+      ctxMenu.hidden = false;
+      const menuW = ctxMenu.offsetWidth || 190;
+      const menuH = ctxMenu.offsetHeight || 96;
+      const x = Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8));
+      const y = Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8));
+      ctxMenu.style.left = `${x}px`;
+      ctxMenu.style.top = `${y}px`;
+    });
+
+    document.addEventListener('click', (e) => {
+      if (ctxMenu && !ctxMenu.hidden && !ctxMenu.contains(e.target)) {
+        hideAddressContextMenu();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && ctxMenu && !ctxMenu.hidden) {
+        hideAddressContextMenu();
+      }
+    });
+    window.addEventListener('scroll', hideAddressContextMenu, true);
+    window.addEventListener('blur', hideAddressContextMenu);
+
+    if ($('ctx-copy-address')) {
+      $('ctx-copy-address').addEventListener('click', () => {
+        const addr = state.contextMenu.address;
+        hideAddressContextMenu();
+        if (addr) copyText(addr, 'address');
+      });
+    }
+    if ($('ctx-edit-label')) {
+      $('ctx-edit-label').addEventListener('click', () => {
+        const addr = state.contextMenu.address;
+        hideAddressContextMenu();
+        if (addr) openLabelModal(addr);
+      });
+    }
+    if ($('ctx-copy-txid')) {
+      $('ctx-copy-txid').addEventListener('click', () => {
+        const txid = state.contextMenu.txid;
+        hideAddressContextMenu();
+        if (txid) copyText(txid, 'transaction ID');
+      });
+    }
 
     // ShadowSend actions
     $('btn-smsg-refresh').addEventListener('click', () => refreshSmsg());

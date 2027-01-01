@@ -291,6 +291,7 @@ def build_handler(
     boot_token: str,
     session_token: str,
     datadir: Path,
+    conf_path: Path,
     portable: bool,
     on_shutdown: Any,
 ):
@@ -302,6 +303,7 @@ def build_handler(
     labels_path = datadir / "phoenix-labels.json"
     bootstrap_status_path = datadir / "phoenix-bootstrap-status.json"
     labels_lock = threading.Lock()
+    conf_lock = threading.Lock()
     labels_cache = load_labels(labels_path)
 
     class PhoenixHandler(http.server.BaseHTTPRequestHandler):
@@ -569,6 +571,95 @@ def build_handler(
                 self._send_json(200, {"ok": True, "labels": snapshot})
                 return
 
+            if path_only == "/api/config/read":
+                with conf_lock:
+                    try:
+                        if not conf_path.exists():
+                            self._send_json(200, {
+                                "ok": True,
+                                "path": str(conf_path),
+                                "exists": False,
+                                "content": "",
+                                "canAutoRestart": False,
+                            })
+                            return
+                        if conf_path.stat().st_size > 64 * 1024:
+                            self._send_json(500, {"error": "blockchaincoinx.conf exceeds the 64 KB editor limit."})
+                            return
+                        raw_text = conf_path.read_text(encoding="utf-8", errors="replace")
+                        if raw_text.startswith("\ufeff"):
+                            raw_text = raw_text[1:]
+                        raw_text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+                        self._send_json(200, {
+                            "ok": True,
+                            "path": str(conf_path),
+                            "exists": True,
+                            "content": raw_text,
+                            "canAutoRestart": False,
+                        })
+                    except OSError as exc:
+                        self._send_json(500, {"error": f"Unable to read blockchaincoinx.conf: {exc}"})
+                return
+
+            if path_only == "/api/config/write":
+                content = body.get("content")
+                if not isinstance(content, str):
+                    self._send_json(400, {"error": "Config content must be a string."})
+                    return
+                normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+                if len(normalized.encode("utf-8")) > 64 * 1024:
+                    self._send_json(400, {"error": "Config file content exceeds 64 KB limit."})
+                    return
+                if any((ord(ch) < 32 and ch not in ("\n", "\t")) or ord(ch) == 127 for ch in normalized):
+                    self._send_json(400, {"error": "Config contains invalid control characters."})
+                    return
+                if normalized and not normalized.endswith("\n"):
+                    normalized += "\n"
+                with conf_lock:
+                    try:
+                        conf_path.parent.mkdir(parents=True, exist_ok=True)
+                        if conf_path.is_file():
+                            bak_path = conf_path.with_name(conf_path.name + ".bak")
+                            bak_path.write_bytes(conf_path.read_bytes())
+                            if os.name != "nt":
+                                os.chmod(bak_path, 0o600)
+                        tmp_path = conf_path.with_name(conf_path.name + ".tmp")
+                        raw_bytes = normalized.encode("utf-8")
+                        tmp_path.write_bytes(raw_bytes)
+                        if os.name != "nt":
+                            os.chmod(tmp_path, 0o600)
+                        os.replace(tmp_path, conf_path)
+                        if os.name != "nt":
+                            os.chmod(conf_path, 0o600)
+                        self._send_json(200, {
+                            "ok": True,
+                            "path": str(conf_path),
+                            "bytesWritten": len(raw_bytes),
+                            "message": "Saved blockchaincoinx.conf cleanly (previous copy backed up to .bak).",
+                        })
+                    except OSError as exc:
+                        self._send_json(500, {"error": f"Failed to save blockchaincoinx.conf: {exc}"})
+                return
+
+            if path_only == "/api/restart":
+                if body.get("confirm") is not True:
+                    self._send_json(400, {"error": "Explicit confirm: true required for safe restart."})
+                    return
+                try:
+                    rpc.call("stop", [])
+                except RuntimeError as exc:
+                    self._send_json(502, {"error": str(exc)})
+                    return
+                self._send_json(200, {
+                    "ok": True,
+                    "restarting": False,
+                    "manualRelaunch": True,
+                    "message": "Daemon stopped cleanly after flushing wallet.dat & LevelDB. Reopen PhoeniX via launch-phoenix.bat to start with the updated blockchaincoinx.conf.",
+                })
+                if callable(on_shutdown):
+                    threading.Timer(0.6, on_shutdown).start()
+                return
+
             if path_only == "/api/shutdown":
                 if body.get("confirm") is not True:
                     self._send_json(400, {"error": "Explicit confirm: true required for safe shutdown."})
@@ -702,7 +793,7 @@ def main() -> int:
                 pass
 
     handler_cls = build_handler(
-        web_ui_dir, rpc, listen_port, boot_token, session_token, datadir, args.portable, shutdown_bridge
+        web_ui_dir, rpc, listen_port, boot_token, session_token, datadir, conf_path, args.portable, shutdown_bridge
     )
     server = http.server.ThreadingHTTPServer(("127.0.0.1", listen_port), handler_cls)
     server_holder["server"] = server

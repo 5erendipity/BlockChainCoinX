@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #endif
@@ -463,6 +464,152 @@ static Object LabelsSnapshotObject()
         obj.push_back(Pair(it->first, it->second));
     }
     return obj;
+}
+
+static const size_t kMaxConfigFileBytes = 64 * 1024;
+static CCriticalSection cs_phoenixConfig;
+
+static bool ReadActiveConfigFile(std::string& pathOut, std::string& contentOut, bool& existsOut, std::string& errOut)
+{
+    LOCK(cs_phoenixConfig);
+    boost::filesystem::path confPath = GetConfigFile();
+    pathOut = confPath.string();
+    contentOut.clear();
+    existsOut = false;
+
+    boost::system::error_code ec;
+    if (!boost::filesystem::exists(confPath, ec)) {
+        return true;
+    }
+    if (!boost::filesystem::is_regular_file(confPath, ec)) {
+        errOut = "Config path is not a regular file.";
+        return false;
+    }
+    boost::uintmax_t fsize = boost::filesystem::file_size(confPath, ec);
+    if (ec || fsize > kMaxConfigFileBytes) {
+        errOut = "blockchaincoinx.conf exceeds the 64 KB editor limit.";
+        return false;
+    }
+
+    std::ifstream ifs(confPath.string().c_str(), std::ios::in | std::ios::binary);
+    if (!ifs.is_open()) {
+        errOut = "Unable to open blockchaincoinx.conf for reading.";
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    std::string raw = oss.str();
+    if (raw.size() >= 3 &&
+        static_cast<unsigned char>(raw[0]) == 0xEF &&
+        static_cast<unsigned char>(raw[1]) == 0xBB &&
+        static_cast<unsigned char>(raw[2]) == 0xBF) {
+        raw.erase(0, 3);
+    }
+
+    std::string normalized;
+    normalized.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+            normalized.push_back('\n');
+        } else {
+            normalized.push_back(raw[i]);
+        }
+    }
+
+    existsOut = true;
+    contentOut = normalized;
+    return true;
+}
+
+static bool WriteActiveConfigFile(const std::string& rawContent, std::string& pathOut, size_t& bytesOut, std::string& errOut)
+{
+    LOCK(cs_phoenixConfig);
+    if (rawContent.size() > kMaxConfigFileBytes) {
+        errOut = "Config file content exceeds 64 KB limit.";
+        return false;
+    }
+
+    std::string normalized;
+    normalized.reserve(rawContent.size() + 1);
+    for (size_t i = 0; i < rawContent.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(rawContent[i]);
+        if (c == '\r') {
+            if (i + 1 < rawContent.size() && rawContent[i + 1] == '\n') continue;
+            normalized.push_back('\n');
+            continue;
+        }
+        if (c == '\0' || c == 0x7F || (c < 0x20 && c != '\n' && c != '\t')) {
+            errOut = "Config contains invalid control characters.";
+            return false;
+        }
+        normalized.push_back(static_cast<char>(c));
+    }
+    if (!normalized.empty() && normalized[normalized.size() - 1] != '\n') {
+        normalized.push_back('\n');
+    }
+
+    boost::filesystem::path confPath = GetConfigFile();
+    pathOut = confPath.string();
+    boost::filesystem::path parentDir = confPath.parent_path();
+    boost::system::error_code ec;
+    if (!parentDir.empty() && !boost::filesystem::exists(parentDir, ec)) {
+        boost::filesystem::create_directories(parentDir, ec);
+    }
+
+    // Preserve previous config in blockchaincoinx.conf.bak if one already existed
+    if (boost::filesystem::exists(confPath, ec) && boost::filesystem::is_regular_file(confPath, ec)) {
+        std::ifstream oldIn(confPath.string().c_str(), std::ios::in | std::ios::binary);
+        if (oldIn.is_open()) {
+            std::ostringstream oldBuf;
+            oldBuf << oldIn.rdbuf();
+            std::string oldStr = oldBuf.str();
+            boost::filesystem::path bakPath = confPath;
+            bakPath += ".bak";
+            FILE* bakFp = std::fopen(bakPath.string().c_str(), "wb");
+            if (bakFp) {
+                if (!oldStr.empty()) {
+                    std::fwrite(oldStr.data(), 1, oldStr.size(), bakFp);
+                }
+                FileCommit(bakFp);
+                std::fclose(bakFp);
+#ifndef WIN32
+                chmod(bakPath.string().c_str(), 0600);
+#endif
+            }
+        }
+    }
+
+    boost::filesystem::path tmpPath = confPath;
+    tmpPath += ".tmp";
+    {
+        FILE* fp = std::fopen(tmpPath.string().c_str(), "wb");
+        if (!fp) {
+            errOut = "Unable to open temporary config file for writing.";
+            return false;
+        }
+        size_t written = normalized.empty() ? 0 : std::fwrite(normalized.data(), 1, normalized.size(), fp);
+        FileCommit(fp);
+        std::fclose(fp);
+        if (written != normalized.size()) {
+            boost::filesystem::remove(tmpPath, ec);
+            errOut = "Short write while saving blockchaincoinx.conf.";
+            return false;
+        }
+    }
+#ifndef WIN32
+    chmod(tmpPath.string().c_str(), 0600);
+#endif
+    if (!RenameOver(tmpPath, confPath)) {
+        boost::filesystem::remove(tmpPath, ec);
+        errOut = "Atomic rename failed for blockchaincoinx.conf.";
+        return false;
+    }
+#ifndef WIN32
+    chmod(confPath.string().c_str(), 0600);
+#endif
+    bytesOut = normalized.size();
+    return true;
 }
 
 static std::string SanitizeBootstrapMessage(const std::string& raw)
@@ -1298,6 +1445,88 @@ static void HandleClientConnection(SOCKET clientSock)
             SendJsonResponse(clientSock, 200, Value(resp));
         }
         closesocket(clientSock);
+        return;
+    }
+
+    if (req.path == "/api/config/read") {
+        std::string confPathStr;
+        std::string confContent;
+        bool confExists = false;
+        std::string confErr;
+        if (!ReadActiveConfigFile(confPathStr, confContent, confExists, confErr)) {
+            SendJsonError(clientSock, 500, confErr);
+        } else {
+            Object resp;
+            resp.push_back(Pair("ok", true));
+            resp.push_back(Pair("path", confPathStr));
+            resp.push_back(Pair("exists", confExists));
+            resp.push_back(Pair("content", confContent));
+            resp.push_back(Pair("canAutoRestart", true));
+            SendJsonResponse(clientSock, 200, Value(resp));
+        }
+        closesocket(clientSock);
+        return;
+    }
+
+    if (req.path == "/api/config/write") {
+        const Value& contentVal = find_value(bodyObj, "content");
+        if (contentVal.type() != str_type) {
+            SendJsonError(clientSock, 400, "Config content must be a string.");
+            closesocket(clientSock);
+            return;
+        }
+        std::string confPathStr;
+        size_t bytesWritten = 0;
+        std::string confErr;
+        if (!WriteActiveConfigFile(contentVal.get_str(), confPathStr, bytesWritten, confErr)) {
+            SendJsonError(clientSock, 400, confErr);
+        } else {
+            Object resp;
+            resp.push_back(Pair("ok", true));
+            resp.push_back(Pair("path", confPathStr));
+            resp.push_back(Pair("bytesWritten", static_cast<boost::int64_t>(bytesWritten)));
+            resp.push_back(Pair("message", "Saved blockchaincoinx.conf cleanly (previous copy backed up to .bak)."));
+            SendJsonResponse(clientSock, 200, Value(resp));
+        }
+        closesocket(clientSock);
+        return;
+    }
+
+    if (req.path == "/api/restart") {
+        const Value& confVal = find_value(bodyObj, "confirm");
+        if (confVal.type() != bool_type || !confVal.get_bool()) {
+            SendJsonError(clientSock, 400, "Explicit confirm: true required for safe restart.");
+            closesocket(clientSock);
+            return;
+        }
+        {
+            LOCK(cs_phoenixState);
+            if (g_fResyncTriggered) {
+                SendJsonError(clientSock, 409, "A restart or bootstrap resync is already in progress.");
+                closesocket(clientSock);
+                return;
+            }
+            g_fResyncTriggered = true;
+        }
+        boost::filesystem::path dataDir = GetDataDir();
+        std::string spawnErr;
+        if (!SpawnBootstrapResyncWorker(dataDir.string(), "restart", "", "", "", port, spawnErr)) {
+            {
+                LOCK(cs_phoenixState);
+                g_fResyncTriggered = false;
+            }
+            SendJsonError(clientSock, 500, spawnErr);
+            closesocket(clientSock);
+            return;
+        }
+        Object resp;
+        resp.push_back(Pair("ok", true));
+        resp.push_back(Pair("restarting", true));
+        resp.push_back(Pair("manualRelaunch", false));
+        resp.push_back(Pair("message", "Daemon flushing wallet.dat & LevelDB cleanly, then restarting PhoeniX automatically..."));
+        SendJsonResponse(clientSock, 200, Value(resp));
+        closesocket(clientSock);
+        StartShutdown();
         return;
     }
 
@@ -2910,14 +3139,16 @@ static void RunPhoenixBootstrapWorker()
 
     g_nWorkerPort = port;
     g_fWorkerHttpStop = false;
-    WriteBootstrapStatusFile(
-        dataDir,
-        mode == "local" ? "verifying" : "downloading",
-        0.0,
-        -1,
-        -1,
-        -1,
-        "Waiting for XCCX daemon to flush wallet.dat and stop cleanly...");
+    if (mode != "restart") {
+        WriteBootstrapStatusFile(
+            dataDir,
+            mode == "local" ? "verifying" : "downloading",
+            0.0,
+            -1,
+            -1,
+            -1,
+            "Waiting for XCCX daemon to flush wallet.dat and stop cleanly...");
+    }
 
     // 1. Wait cleanly for parent daemon exit (NEVER force-kill!)
     long parentPid = std::strtol(pidStr.c_str(), NULL, 10);
@@ -2943,12 +3174,22 @@ static void RunPhoenixBootstrapWorker()
     }
 
     if (!parentExited) {
-        WriteBootstrapStatusFile(dataDir, "error", -1.0, -1, -1, -1, "Timed out waiting for daemon to exit cleanly. Existing block data was preserved.");
+        if (mode != "restart") {
+            WriteBootstrapStatusFile(dataDir, "error", -1.0, -1, -1, -1, "Timed out waiting for daemon to exit cleanly. Existing block data was preserved.");
+        }
         return;
     }
 
     // Brief grace pause for OS file handle release on txleveldb/LOCK
     SleepMs(800);
+
+    // Fast path for Safe Restart (e.g. after editing blockchaincoinx.conf)
+    if (mode == "restart") {
+        CloseOldPhoenixAppWindows();
+        SleepMs(250);
+        LaunchFreshPhoenixInstance(exePath, dataDir, port);
+        return;
+    }
 
     // Start tiny status HTTP responder on 127.0.0.1:<port> so the open wallet window renders live progress
     NewThread(ThreadBootstrapWorkerHttpLoop, NULL);

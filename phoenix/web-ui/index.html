@@ -492,7 +492,15 @@
           <div class="panel">
             <div class="panel-header wrap-header">
               <h2>Unspent Outputs (UTXOs)</h2>
-              <input type="search" id="utxo-search" class="input input-sm" placeholder="Filter by address or txid" />
+              <div class="toolbar-inline">
+                <select id="utxo-sort" class="input input-sm" aria-label="Sort unspent outputs">
+                  <option value="maturity-desc" selected>Maturity (Most Mature First)</option>
+                  <option value="maturity-asc">Maturity (Maturing First)</option>
+                  <option value="amount-desc">Amount (High → Low)</option>
+                  <option value="confs-desc">Confirmations (High → Low)</option>
+                </select>
+                <input type="search" id="utxo-search" class="input input-sm" placeholder="Filter by address or txid" />
+              </div>
             </div>
             <div class="table-wrap">
               <table class="data-table">
@@ -644,9 +652,14 @@
           </div>
         </section>
 
-        <!-- VIEW: CONSOLE -->
+        <!-- VIEW: CONSOLE & CONFIG -->
         <section class="view" id="view-console" hidden>
-          <div class="panel console-panel">
+          <div class="console-subtabs" role="tablist" aria-label="Console tools">
+            <button type="button" class="seg-btn is-active" id="tab-console-rpc" data-console-tab="rpc" role="tab" aria-selected="true">RPC Console</button>
+            <button type="button" class="seg-btn" id="tab-console-conf" data-console-tab="conf" role="tab" aria-selected="false">blockchaincoinx.conf</button>
+          </div>
+
+          <div class="panel console-panel" id="console-pane-rpc">
             <div class="panel-header wrap-header">
               <div>
                 <h2>RPC Debug Console</h2>
@@ -681,6 +694,55 @@
                 data-bwignore="true"
               />
               <button type="button" class="btn btn-primary" id="btn-console-run">Run</button>
+            </div>
+          </div>
+
+          <div class="panel conf-panel" id="console-pane-conf" hidden>
+            <div class="panel-header wrap-header">
+              <div>
+                <div class="conf-title-row">
+                  <h2>blockchaincoinx.conf Editor</h2>
+                  <span class="conf-dirty-tag" id="conf-dirty-badge" hidden>Unsaved changes</span>
+                </div>
+                <div class="meta-text mono break-all" id="conf-file-path">Loading config path…</div>
+              </div>
+              <div class="inline-form">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-conf-reload">Reload</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-conf-save">Save Config</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-conf-save-restart">Save &amp; Safe Restart</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-conf-restart-only">Safe Restart</button>
+              </div>
+            </div>
+
+            <div class="conf-snippets-bar">
+              <span class="meta-text">Quick insert:</span>
+              <button type="button" class="btn btn-secondary btn-sm mono" data-conf-snippet="staking=1">+ staking=1</button>
+              <button type="button" class="btn btn-secondary btn-sm mono" data-conf-snippet="reservebalance=0">+ reservebalance=0</button>
+              <button type="button" class="btn btn-secondary btn-sm mono" data-conf-snippet="listen=1">+ listen=1</button>
+              <button type="button" class="btn btn-secondary btn-sm mono" data-conf-snippet="maxconnections=32">+ maxconnections=32</button>
+              <button type="button" class="btn btn-secondary btn-sm mono" data-conf-snippet="addnode=139.180.174.204:33110">+ addnode</button>
+            </div>
+
+            <div class="conf-editor-wrap">
+              <textarea
+                id="conf-editor"
+                class="input mono conf-textarea"
+                rows="16"
+                placeholder="# blockchaincoinx.conf&#10;# Lines starting with # are comments. Changes take effect after Safe Restart."
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                spellcheck="false"
+                data-lpignore="true"
+                data-1p-ignore="true"
+                data-bwignore="true"
+              ></textarea>
+            </div>
+
+            <div class="conf-footer-bar">
+              <div class="field-hint" id="conf-status-hint">
+                Saves atomically with a <code>.bak</code> backup copy. Click <strong>Save &amp; Safe Restart</strong> to flush <code>wallet.dat</code> &amp; LevelDB and relaunch with the new config.
+              </div>
             </div>
           </div>
         </section>
@@ -992,17 +1054,28 @@
         </div>
 
         <div class="cc-toolbar">
+          <div class="cc-mode-group">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-toggle-all">(un)select all</button>
+            <label class="cc-radio-label">
+              <input type="radio" name="cc-view-mode" id="cc-mode-tree" value="tree" checked />
+              <span>Tree mode</span>
+            </label>
+            <label class="cc-radio-label">
+              <input type="radio" name="cc-view-mode" id="cc-mode-list" value="list" />
+              <span>List mode</span>
+            </label>
+          </div>
           <input type="search" id="cc-search" class="input input-sm cc-search-input" placeholder="Filter by label, address, or txid…" autocomplete="off" />
           <select id="cc-sort" class="input input-sm cc-sort-select" aria-label="Sort UTXOs">
-            <option value="amount-desc">Amount (High → Low)</option>
+            <option value="amount-desc" selected>Amount (High → Low)</option>
             <option value="amount-asc">Amount (Low → High)</option>
+            <option value="maturity-desc">Maturity (Most Mature First)</option>
+            <option value="maturity-asc">Maturity (Maturing First)</option>
             <option value="confs-desc">Confirmations (High → Low)</option>
             <option value="confs-asc">Confirmations (Low → High)</option>
           </select>
           <div class="cc-quick-btns">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-select-all">Select All</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-select-mature">Mature Only</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-select-none">Unselect All</button>
           </div>
         </div>
 
@@ -1010,17 +1083,18 @@
           <table class="data-table cc-table">
             <thead>
               <tr>
-                <th class="cc-col-check"><input type="checkbox" id="cc-check-all" aria-label="Toggle all visible UTXOs" /></th>
-                <th>Label &amp; Address</th>
-                <th>Outpoint</th>
+                <th class="cc-col-tree-check"><input type="checkbox" id="cc-check-all" aria-label="Toggle all visible UTXOs" /></th>
+                <th class="num">Amount (XCCX)</th>
+                <th>Label</th>
+                <th>Address / Outpoint</th>
+                <th>Date / Age</th>
                 <th class="num">Confs</th>
                 <th>Maturity</th>
-                <th class="num">Amount (XCCX)</th>
               </tr>
             </thead>
             <tbody id="cc-utxo-tbody">
               <tr>
-                <td colspan="6" class="empty-cell">No spendable UTXOs loaded.</td>
+                <td colspan="7" class="empty-cell">No spendable UTXOs loaded.</td>
               </tr>
             </tbody>
           </table>
@@ -1044,6 +1118,33 @@
         </div>
       </div>
     </div>
+  </div>
+
+  <!-- MODAL: CONFIRM SAFE RESTART -->
+  <div class="modal-backdrop" id="modal-confirm-restart" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-restart-title">
+      <div class="modal-header">
+        <h3 id="modal-restart-title">Safe Daemon Restart</h3>
+        <button type="button" class="icon-btn" data-close-modal="modal-confirm-restart" aria-label="Close">×</button>
+      </div>
+      <div class="prose-stack">
+        <p id="restart-modal-summary">
+          PhoeniX will flush <code>wallet.dat</code> and LevelDB cleanly, wait for the daemon to exit, and relaunch automatically using your saved <code>blockchaincoinx.conf</code>.
+        </p>
+        <p class="warn-text">Do not unplug your USB drive while the restart is in progress.</p>
+        <div class="form-actions">
+          <button type="button" class="btn btn-primary" id="btn-confirm-restart">Confirm Safe Restart</button>
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-confirm-restart">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- GLOBAL RIGHT-CLICK CONTEXT MENU (ADDRESS / TXID COPY) -->
+  <div class="context-menu" id="addr-context-menu" role="menu" hidden>
+    <button type="button" class="context-menu-item" id="ctx-copy-address" role="menuitem">Copy Address</button>
+    <button type="button" class="context-menu-item" id="ctx-edit-label" role="menuitem">Edit Label…</button>
+    <button type="button" class="context-menu-item" id="ctx-copy-txid" role="menuitem" hidden>Copy Transaction ID</button>
   </div>
 
   <script src="./qr.js"></script>
