@@ -2522,6 +2522,9 @@ bool LoadBlockIndex(bool fAllowNew)
     if (!txdb.LoadBlockIndex())
         return false;
 
+    if (fRequestShutdown)
+        return true;
+
     //
     // Init with genesis block
     //
