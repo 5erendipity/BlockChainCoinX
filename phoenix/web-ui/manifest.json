@@ -1,19 +1,19 @@
 {
   "name": "XCCX — BlockChainCoinX",
   "short_name": "XCCX",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#0b0d0e",
   "theme_color": "#0b0d0e",
   "icons": [
     {
-      "src": "/xccx-desktop.png",
+      "src": "./xccx-desktop.png",
       "sizes": "256x256",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/favicon.ico",
+      "src": "./favicon.ico",
       "sizes": "16x16 24x24 32x32 48x48 64x64 128x128 256x256",
       "type": "image/x-icon"
     }

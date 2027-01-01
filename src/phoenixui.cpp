@@ -11,7 +11,7 @@
 //  - Per-launch 256-bit OpenSSL RAND_bytes bootstrap token exchanged once into an
 //    HttpOnly SameSite=Strict session cookie + in-memory session token (constant-time).
 //  - Strict RPC method allowlist executed in-process via tableRPC.execute()
-//    (blocks dumpprivkey, dumpwallet, importprivkey, stop, etc.).
+//    (includes Coin Control raw-tx & Console wallet RPCs; gates shutdown via /api/shutdown).
 //  - Static UI assets served directly from compiled-in phoenix_assets.h (zero disk paths).
 //  - Browser opened safely via ShellExecuteA (Windows) or fork/execvp (macOS/Linux) — never system().
 
@@ -562,6 +562,9 @@ static std::set<std::string> BuildAllowedRpcSet()
     allowed.insert("getrawmempool");
     allowed.insert("getrawtransaction");
     allowed.insert("decoderawtransaction");
+    allowed.insert("createrawtransaction");
+    allowed.insert("signrawtransaction");
+    allowed.insert("sendrawtransaction");
     allowed.insert("getbalance");
     allowed.insert("listaccounts");
     allowed.insert("getaddressesbyaccount");

@@ -1735,6 +1735,310 @@ code {
   gap: 12px;
 }
 
+.sync-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sync-detail {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.sync-percent {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--accent-hover);
+}
+
+.sync-bar-track {
+  position: relative;
+  height: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+.sync-bar-fill {
+  position: relative;
+  height: 100%;
+  width: 0%;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--accent-deep) 0%, var(--accent) 60%, var(--ok) 100%);
+  transition: width 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+}
+
+.sync-bar-fill.is-animated::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.24) 50%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: sync-shimmer 2.1s ease-in-out infinite;
+}
+
+.sync-bar-fill.is-indeterminate {
+  width: 38%;
+  animation: sync-indeterminate 1.6s ease-in-out infinite;
+}
+
+.sync-bar-fill.is-done {
+  background: var(--ok);
+}
+
+.sync-bar-fill.is-done::after {
+  animation: none;
+  opacity: 0;
+}
+
+/* Coin Control (Send view + UTXO Selection Modal) */
+.send-header-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+#btn-open-coin-control.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-hover);
+}
+
+.cc-summary-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cc-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cc-summary-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.cc-summary-title strong {
+  color: var(--accent-hover);
+}
+
+.cc-summary-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cc-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  font-size: 12px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(20, 184, 166, 0.22);
+}
+
+.cc-summary-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cc-kv-label {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.cc-summary-change-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding-top: 6px;
+  border-top: 1px solid rgba(20, 184, 166, 0.16);
+}
+
+.modal-xl {
+  max-width: 880px;
+}
+
+.cc-modal-body {
+  padding: 16px 20px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cc-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.cc-metric-cell {
+  padding: 10px 12px;
+  border-right: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cc-metric-cell:last-child {
+  border-right: none;
+}
+
+.cc-metric-cell strong {
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.cc-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cc-search-input {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
+.cc-sort-select {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.cc-quick-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cc-table-wrap {
+  max-height: 310px;
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+}
+
+.cc-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-elevated);
+  z-index: 2;
+}
+
+.cc-col-check {
+  width: 36px;
+  text-align: center;
+}
+
+.cc-row {
+  cursor: pointer;
+}
+
+.cc-row:hover {
+  background: rgba(161, 168, 176, 0.06);
+}
+
+.cc-row.is-selected {
+  background: var(--accent-soft);
+}
+
+.cc-row input[type="checkbox"],
+#cc-check-all {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+}
+
+.cc-change-section {
+  padding-top: 2px;
+}
+
+.cc-modal-footer {
+  padding-top: 4px;
+}
+
+/* Transaction & UTXO Maturity Grey-to-Green Pinwheel */
+.maturity-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+
+.maturity-pinwheel {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.maturity-pinwheel .pw-blade {
+  fill: #4b525c;
+  stroke: var(--bg-surface);
+  stroke-width: 0.95;
+  stroke-linejoin: round;
+  transition: fill 200ms ease;
+}
+
+.maturity-pinwheel .pw-blade.is-lit {
+  fill: var(--ok);
+}
+
+.maturity-pinwheel.is-mature .pw-blade.is-lit {
+  fill: #10b981;
+}
+
+.maturity-pinwheel .pw-hub {
+  fill: #6b7280;
+  stroke: var(--bg-surface);
+  stroke-width: 0.9;
+}
+
+.maturity-pinwheel .pw-hub.is-maturing {
+  fill: #2dd4bf;
+}
+
+.maturity-pinwheel .pw-hub.is-mature {
+  fill: #34d399;
+}
+
 .console-panel {
   display: flex;
   flex-direction: column;
@@ -1800,7 +2104,7 @@ code {
 }
 
 .console-result.is-error {
-  border-left-color: var(--danger);
+  border-left-color: var(--err);
   color: #fca5a5;
   background: rgba(239, 68, 68, 0.06);
 }
@@ -1855,6 +2159,15 @@ code {
   .mobile-only {
     display: inline-flex;
   }
+  .topbar {
+    height: auto;
+    min-height: 56px;
+    padding: 10px 16px;
+    flex-wrap: wrap;
+  }
+  .topbar-actions {
+    flex-wrap: wrap;
+  }
   .sidebar {
     position: fixed;
     left: 0;
@@ -1871,6 +2184,17 @@ code {
   }
   .field-grid-2 {
     grid-template-columns: 1fr;
+  }
+  .cc-summary-grid,
+  .cc-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .cc-metric-cell:nth-child(2) {
+    border-right: none;
+  }
+  .cc-metric-cell:nth-child(1),
+  .cc-metric-cell:nth-child(2) {
+    border-bottom: 1px solid var(--border-subtle);
   }
   .sync-metrics-right {
     text-align: left;

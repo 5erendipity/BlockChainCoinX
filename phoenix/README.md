@@ -1,8 +1,8 @@
 # BlockChainCoinX — PhoeniX (Stage 1B Local Browser-UI Wallet)
 
-**PhoeniX** is a strictly additive, zero-dependency static browser wallet UI (`phoenix/web-ui/`) paired with a loopback-only local HTTP bridge (`phoenix/bridge/`) that talks directly to your local `blockchaincoinxd` daemon over `127.0.0.1` JSON-RPC.
+**PhoeniX** is a strictly additive, zero-dependency static browser wallet UI (`phoenix/web-ui/`) paired with a loopback-only local HTTP bridge (`phoenix/bridge/`) that talks directly to your local `blockchaincoinxd` or `blockchaincoinxd-lite` daemon over `127.0.0.1` JSON-RPC.
 
-It leaves existing Qt wallets (`blockchaincoinx-qt`), `wallet.dat`, consensus rules, and live `WebWaL` completely untouched, while unlocking clean **macOS Universal (`arm64` + `x86_64`)** desktop support and a shared UI layer across Windows, Linux, macOS, and Web.
+It leaves existing Qt wallets (`blockchaincoinx-qt`, `blockchaincoinx-qt-lite`), `wallet.dat`, consensus rules, and live `WebWaL` completely untouched, while unlocking clean **macOS Universal (`arm64` + `x86_64`)** desktop support and a shared UI layer across Windows, Linux, macOS, and Web.
 
 ---
 
@@ -19,11 +19,13 @@ It leaves existing Qt wallets (`blockchaincoinx-qt`), `wallet.dat`, consensus ru
 
 ## Quick Start (Windows / Linux / macOS)
 
-1. Make sure `blockchaincoinxd` is running locally with `server=1`, `rpcbind=127.0.0.1`, `rpcuser`, and `rpcpassword` in `blockchaincoinx.conf`.
+1. Make sure `blockchaincoinxd` (or `blockchaincoinxd-lite`) is running locally with `server=1`, `rpcbind=127.0.0.1`, `rpcuser`, and `rpcpassword` in `blockchaincoinx.conf`.
 2. Launch PhoeniX:
    - **macOS / Linux:**
      ```bash
      ./phoenix/launch-phoenix.sh
+     # Or for Lite wallet datadir:
+     ./phoenix/launch-phoenix.sh --lite
      ```
    - **Windows:**
      ```bat
@@ -39,6 +41,6 @@ It leaves existing Qt wallets (`blockchaincoinx-qt`), `wallet.dat`, consensus ru
 - **DNS rebinding defense:** Rejects any request whose `Host` header is not `127.0.0.1:<port>` or `localhost:<port>`.
 - **CSRF defense:** Enforces strict same-origin `Origin`, `Sec-Fetch-Site`, and `X-Requested-With: PhoeniX` headers on all `POST` routes with zero wildcard CORS.
 - **Per-launch ephemeral authentication:** Generates a fresh 256-bit one-time bootstrap token and 256-bit session token in memory on every launch, compared in constant time.
-- **Strict RPC allowlist:** Blocks key-exfiltration and destructive RPCs (`dumpprivkey`, `dumpwallet`, `importwallet`, `importprivkey`, `backupwallet`, `sendalert`, `stop`).
+- **Authenticated RPC allowlist:** Executes only allowlisted wallet, Coin Control (`createrawtransaction` / `signrawtransaction` / `sendrawtransaction`), and Console RPCs over the per-launch authenticated loopback session (gating daemon shutdown behind `/api/shutdown` and blocking `sendalert`).
 - **XSS-safe SMSG rendering:** `phoenix/web-ui/app.js` uses zero `innerHTML`/`outerHTML` and enforces a strict `Content-Security-Policy` (`default-src 'self'`).
 - **XCCX `json_spirit` duplicate-key preservation:** Correctly extracts all repeated `"message"`, `"key"`, and `"bucket"` pairs from `smsginbox`, `smsgoutbox`, `smsglocalkeys`, and `smsgbuckets`.

@@ -45,6 +45,7 @@
     transactions: [],
     receivedAddresses: [],
     utxos: [],
+    txTimeCache: {},
     peers: [],
     smsg: {
       enabled: false,
@@ -62,6 +63,13 @@
     smsgComposingNew: false,
     editingLabelAddr: null,
     pendingSend: null,
+    coinControl: {
+      selectedKeys: new Set(),
+      draftKeys: new Set(),
+      changeAddress: '',
+      search: '',
+      sort: 'amount-desc',
+    },
     pollTimer: null,
     previewScenario: 'syncing',
     previewTimer: null,
@@ -461,8 +469,10 @@
       typeof state.lastBlockTime === 'number' && state.lastBlockTime > 0
         ? Math.max(0, nowSec - state.lastBlockTime)
         : 0;
-    // BlockChainCoinX targets ~64s block spacing
-    const estTipFromTime = lagSec > 180 ? localBlocks + Math.floor(lagSec / 64) : localBlocks;
+    // BlockChainCoinX targets ~64s block spacing, but real PoW/PoS variance
+    // regularly produces 3-10 min gaps between blocks. Only extrapolate a
+    // wall-clock tip once the latest block is genuinely stale (> 15 min old).
+    const estTipFromTime = lagSec > 900 ? localBlocks + Math.floor(lagSec / 64) : localBlocks;
     const targetHeight = Math.max(localBlocks, maxPeerHeight, estTipFromTime);
     const remaining = Math.max(0, targetHeight - localBlocks);
 
@@ -712,12 +722,17 @@
       { address: 'BPhxVaultMain11111111111111111111111', account: 'Cold Storage Vault', amount: 25000.0 },
     ];
     state.utxos = [
-      { address: 'BPhxVaultMain11111111111111111111111', txid: 'a4f1e29d0b1c8844aa2299cc77110055aa44332211ffeeddccbbaa9988776655', vout: 0, confirmations: 4820, amount: 12500.0 },
-      { address: 'BPhxVaultMain11111111111111111111111', txid: 'b8c2d41e9a3f7712bb3388dd66221144bb55443322eeddccbbaa998877665544', vout: 1, confirmations: 4105, amount: 12500.0 },
+      { address: 'BPhxVaultMain11111111111111111111111', txid: 'a4f1e29d0b1c8844aa2299cc77110055aa44332211ffeeddccbbaa9988776655', vout: 0, confirmations: 4820, blocktime: nowSec - 86400 * 3, amount: 12500.0 },
+      { address: 'BPhxVaultMain11111111111111111111111', txid: 'b8c2d41e9a3f7712bb3388dd66221144bb55443322eeddccbbaa998877665544', vout: 1, confirmations: 4105, blocktime: nowSec - 86400 * 2 - 43200, amount: 10000.0 },
+      { address: 'BPhxVaultMain11111111111111111111111', txid: 'd9e4f50112ab6677cc4499ee55332211cc66554433ddccbbaa99887766554433', vout: 0, confirmations: 312, blocktime: nowSec - 37440, amount: 2500.0 },
+      { address: 'BPhxVaultMain11111111111111111111111', txid: 'e1f2a30456cd7788dd5500ff44221100dd77665544ccbbaa9988776655443322', vout: 2, confirmations: 18, blocktime: nowSec - 2160, amount: 12.5 },
     ];
     state.transactions = [
-      { category: 'generate', address: 'BPhxVaultMain11111111111111111111111', txid: 'c1d2e3f400112233445566778899aabbccddeeff00112233445566778899aabb', time: nowSec - 7200, confirmations: 112, amount: 12.5, generated: true },
-      { category: 'receive', address: 'BPhxVaultMain11111111111111111111111', txid: 'a4f1e29d0b1c8844aa2299cc77110055aa44332211ffeeddccbbaa9988776655', time: nowSec - 86400 * 3, confirmations: 4820, amount: 12500.0 },
+      { category: 'receive', address: 'BPhxVaultMain11111111111111111111111', txid: '0a1b2c3d44556677889900aabbccddeeff11223344556677889900aabbccddee', time: nowSec - 18, confirmations: 0, amount: 50.0 },
+      { category: 'receive', address: 'BPhxVaultMain11111111111111111111111', txid: 'f9e8d7c6554433221100aabbccddeeff00112233445566778899aabbccddeeff', time: nowSec - 110, confirmations: 2, amount: 125.0 },
+      { category: 'immature', address: 'BPhxVaultMain11111111111111111111111', txid: 'e1f2a30456cd7788dd5500ff44221100dd77665544ccbbaa9988776655443322', time: nowSec - 2160, blocktime: nowSec - 2160, confirmations: 42, amount: 12.5, generated: true },
+      { category: 'generate', address: 'BPhxVaultMain11111111111111111111111', txid: 'c1d2e3f400112233445566778899aabbccddeeff00112233445566778899aabb', time: nowSec - 7200, blocktime: nowSec - 7200, confirmations: 112, amount: 12.5, generated: true },
+      { category: 'receive', address: 'BPhxVaultMain11111111111111111111111', txid: 'a4f1e29d0b1c8844aa2299cc77110055aa44332211ffeeddccbbaa9988776655', time: nowSec - 86400 * 3, blocktime: nowSec - 86400 * 3, confirmations: 4820, amount: 12500.0 },
     ];
     state.peers = [
       { addr: '149.28.44.101:33110', subver: state.previewSubver, startingheight: tip, inbound: false },
@@ -929,6 +944,9 @@
       return;
     }
 
+    // Fetch /api/meta independently so bootstrapStatus renders even while daemon RPC is offline/starting
+    const metaPromise = apiPost('/api/meta', {}).catch(() => null);
+
     try {
       const [info, staking, txs, recvs, utxos, peers, groupings, metaResp, bestHash] = await Promise.all([
         rpc('getinfo'),
@@ -938,7 +956,7 @@
         rpc('listunspent', [0, 9999999]).catch(() => []),
         rpc('getpeerinfo').catch(() => []),
         rpc('listaddressgroupings').catch(() => []),
-        apiPost('/api/meta', {}).catch(() => null),
+        metaPromise,
         rpc('getbestblockhash').catch(() => null),
       ]);
 
@@ -958,27 +976,15 @@
       state.receivedAddresses = Array.isArray(recvs) ? recvs : [];
       state.utxos = Array.isArray(utxos) ? utxos : [];
       state.peers = Array.isArray(peers) ? peers : [];
+      indexTxTimestampsFromList(state.transactions);
+      await hydrateMissingYoungUtxoTimes(state.utxos);
+      pruneStaleCoinControlSelection();
 
       if (typeof state.info.blocks === 'number') {
         recordSyncSample(state.info.blocks);
       }
 
-      if (metaResp && typeof metaResp === 'object') {
-        state.meta = {
-          datadir: typeof metaResp.datadir === 'string' ? metaResp.datadir : '',
-          portable: Boolean(metaResp.portable),
-          embedded: Boolean(metaResp.embedded),
-          requiresEncryption: metaResp.requiresEncryption !== false,
-          bootstrapStatus: metaResp.bootstrapStatus || null,
-        };
-        if (metaResp.labels && typeof metaResp.labels === 'object') {
-          state.labels = metaResp.labels;
-        }
-        if (metaResp.blockIntervals && typeof metaResp.blockIntervals === 'object') {
-          state.blockIntervals = metaResp.blockIntervals;
-        }
-      }
-
+      applyMetaResponse(metaResp);
       rebuildInternalAddressSet(groupings);
 
       $('connection-banner').hidden = true;
@@ -989,6 +995,8 @@
       }
     } catch (err) {
       if (state.shuttingDown || state.walletEncryptedPendingRestart) return;
+      const metaResp = await metaPromise;
+      applyMetaResponse(metaResp);
       state.connected = false;
       $('sidebar-conn-state').textContent = 'Offline';
       renderSyncBanner();
@@ -998,6 +1006,513 @@
         err instanceof Error
           ? err.message
           : 'Confirm blockchaincoinx is running and reopen the wallet via blockchaincoinx.exe.';
+    }
+  }
+
+  function applyMetaResponse(metaResp) {
+    if (!metaResp || typeof metaResp !== 'object') return;
+    state.meta = {
+      datadir: typeof metaResp.datadir === 'string' ? metaResp.datadir : '',
+      portable: Boolean(metaResp.portable),
+      embedded: Boolean(metaResp.embedded),
+      requiresEncryption: metaResp.requiresEncryption !== false,
+      bootstrapStatus: metaResp.bootstrapStatus || null,
+    };
+    if (metaResp.labels && typeof metaResp.labels === 'object') {
+      state.labels = metaResp.labels;
+    }
+    if (metaResp.blockIntervals && typeof metaResp.blockIntervals === 'object') {
+      state.blockIntervals = metaResp.blockIntervals;
+    }
+  }
+
+  /* ---- Coin Control & Time-Based Stake Age Helpers ---- */
+  const COIN_SATS = 100000000;
+  const MIN_TX_FEE_SATS = 1000000; // 0.01 XCCX (src/main.h MIN_TX_FEE)
+  const DUST_CHANGE_SATS = 1000000; // 0.01 XCCX (src/main.cpp CENT dust threshold)
+  const STAKE_MIN_AGE_SEC = 3600; // 1 hour (src/main.cpp: unsigned int nStakeMinAge = 1 * 60 * 60)
+  const TARGET_BLOCK_SPACING_SEC = 120; // 2 minutes (src/main.cpp: unsigned int nTargetSpacing = 2 * 60)
+
+  function indexTxTimestampsFromList(txList) {
+    if (!Array.isArray(txList)) return;
+    txList.forEach((tx) => {
+      if (!tx || typeof tx.txid !== 'string' || !tx.txid) return;
+      const ts = Number(tx.blocktime || tx.time || 0);
+      if (ts > 0) {
+        state.txTimeCache[tx.txid] = ts;
+      }
+    });
+  }
+
+  async function hydrateMissingYoungUtxoTimes(utxoList) {
+    if (state.previewMode || !Array.isArray(utxoList) || !utxoList.length) return;
+    const missing = [];
+    const seen = new Set();
+    for (let i = 0; i < utxoList.length; i += 1) {
+      const u = utxoList[i];
+      if (!u || !u.txid) continue;
+      const confs = Number(u.confirmations || 0);
+      if (confs <= 0 || confs > 120) continue;
+      if (u.blocktime || u.time || state.txTimeCache[u.txid] || seen.has(u.txid)) continue;
+      seen.add(u.txid);
+      missing.push(u.txid);
+      if (missing.length >= 12) break;
+    }
+    if (!missing.length) return;
+    await Promise.all(
+      missing.map(async (txid) => {
+        const detail = await rpc('gettransaction', [txid]).catch(() => null);
+        if (!detail || typeof detail !== 'object') return;
+        const ts = Number(detail.blocktime || detail.time || 0);
+        if (ts > 0) {
+          state.txTimeCache[txid] = ts;
+        }
+      })
+    );
+  }
+
+  function fmtShortAge(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    if (s < 60) return `${s}s`;
+    const mins = Math.floor(s / 60);
+    if (mins < 60) return `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    if (hrs < 24) return remM > 0 ? `${hrs}h ${remM}m` : `${hrs}h`;
+    const days = Math.floor(hrs / 24);
+    const remH = hrs % 24;
+    return remH > 0 ? `${days}d ${remH}h` : `${days}d`;
+  }
+
+  function getUtxoStakeMaturity(u, nowSec) {
+    const confs = Math.max(0, Number(u && u.confirmations ? u.confirmations : 0));
+    if (confs <= 0) {
+      return {
+        unconfirmed: true,
+        mature: false,
+        progress: 0,
+        target: STAKE_MIN_AGE_SEC,
+        label: 'Unconfirmed',
+        statusClass: 'status-caution',
+        tooltip: 'Unconfirmed — requires confirmation + 60m min stake age',
+      };
+    }
+
+    const now = typeof nowSec === 'number' ? nowSec : Math.floor(Date.now() / 1000);
+    const txTime = Number(
+      (u && (u.blocktime || u.time)) ||
+        (u && u.txid && state.txTimeCache[u.txid]) ||
+        0
+    );
+
+    if (txTime > 0) {
+      const ageSec = Math.max(0, now - txTime);
+      const mature = ageSec >= STAKE_MIN_AGE_SEC;
+      const remMin = Math.max(1, Math.ceil((STAKE_MIN_AGE_SEC - ageSec) / 60));
+      const ageMin = Math.floor(ageSec / 60);
+      return {
+        unconfirmed: false,
+        mature,
+        progress: ageSec,
+        target: STAKE_MIN_AGE_SEC,
+        label: mature ? 'Stake-ready' : `Maturing (${remMin}m)`,
+        statusClass: mature ? 'status-ok' : 'status-warn',
+        tooltip: mature
+          ? `Stake-ready · age ${fmtShortAge(ageSec)} (${fmtInt(confs)} confs)`
+          : `Maturing for staking · ${ageMin}m / 60m min stake age (${remMin}m left, ${fmtInt(confs)} confs)`,
+      };
+    }
+
+    // Fallback when historical tx isn't in recent listtransactions (nTargetSpacing = 2m -> ~30 blocks = 60m)
+    const estAgeSec = confs * TARGET_BLOCK_SPACING_SEC;
+    const mature = estAgeSec >= STAKE_MIN_AGE_SEC;
+    const remMin = Math.max(1, Math.ceil((STAKE_MIN_AGE_SEC - estAgeSec) / 60));
+    const estMin = Math.floor(estAgeSec / 60);
+    return {
+      unconfirmed: false,
+      mature,
+      progress: estAgeSec,
+      target: STAKE_MIN_AGE_SEC,
+      label: mature ? 'Stake-ready' : `Maturing (~${remMin}m)`,
+      statusClass: mature ? 'status-ok' : 'status-warn',
+      tooltip: mature
+        ? `Stake-ready (~${fmtShortAge(estAgeSec)}, ${fmtInt(confs)} confs)`
+        : `Maturing for staking (~${estMin}m / 60m est. at 2m blocks, ${fmtInt(confs)} confs)`,
+    };
+  }
+
+  function toSats(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.round(n * COIN_SATS);
+  }
+
+  function fromSats(sats) {
+    return Number((sats / COIN_SATS).toFixed(8));
+  }
+
+  function utxoOutpointKey(u) {
+    return `${u && u.txid ? String(u.txid) : ''}:${u && u.vout !== undefined ? u.vout : ''}`;
+  }
+
+  function getBaseFeePerKbSats() {
+    const payFee = state.info && typeof state.info.paytxfee === 'number' ? toSats(state.info.paytxfee) : 0;
+    return Math.max(MIN_TX_FEE_SATS, payFee);
+  }
+
+  function estimateTxBytes(inputCount, outputCount) {
+    if (inputCount <= 0) return 0;
+    // XCCX CTransaction: 4B version + 4B nTime + varint vin + varint vout + 4B locktime (~14B)
+    // + ~148B per P2PKH input + ~34B per P2PKH output
+    return 14 + inputCount * 148 + Math.max(1, outputCount) * 34;
+  }
+
+  function computeMinFeeSatsForBytes(bytes) {
+    if (bytes <= 0) return 0;
+    return (1 + Math.floor(bytes / 1000)) * getBaseFeePerKbSats();
+  }
+
+  function getSelectedUtxosFromSet(keySet) {
+    if (!keySet || keySet.size === 0) return [];
+    const byKey = new Map();
+    state.utxos.forEach((u) => {
+      if (u && u.txid) byKey.set(utxoOutpointKey(u), u);
+    });
+    const list = [];
+    keySet.forEach((k) => {
+      const hit = byKey.get(k);
+      if (hit) list.push(hit);
+    });
+    return list;
+  }
+
+  function computeCoinControlPlan(keySet, sendAmountXccx) {
+    const utxos = getSelectedUtxosFromSet(keySet);
+    const totalSats = utxos.reduce((acc, u) => acc + toSats(u.amount), 0);
+    const sendSats = toSats(sendAmountXccx);
+    if (!utxos.length) {
+      return {
+        utxos,
+        totalSats: 0,
+        sendSats,
+        estBytes: 0,
+        feeSats: 0,
+        maxSendSats: 0,
+        changeSats: 0,
+        dustAbsorbedSats: 0,
+        insufficient: false,
+      };
+    }
+
+    // Estimate 1-output fee for Max Sendable (no change output)
+    const bytes1Out = estimateTxBytes(utxos.length, 1);
+    const fee1Out = computeMinFeeSatsForBytes(bytes1Out);
+    const maxSendSats = Math.max(0, totalSats - fee1Out);
+
+    if (sendSats <= 0) {
+      return {
+        utxos,
+        totalSats,
+        sendSats: 0,
+        estBytes: bytes1Out,
+        feeSats: fee1Out,
+        maxSendSats,
+        changeSats: 0,
+        dustAbsorbedSats: 0,
+        insufficient: false,
+      };
+    }
+
+    // First test with 2 outputs (recipient + change)
+    const bytes2Out = estimateTxBytes(utxos.length, 2);
+    const fee2Out = computeMinFeeSatsForBytes(bytes2Out);
+    const rawChange2 = totalSats - sendSats - fee2Out;
+
+    if (rawChange2 >= DUST_CHANGE_SATS) {
+      return {
+        utxos,
+        totalSats,
+        sendSats,
+        estBytes: bytes2Out,
+        feeSats: fee2Out,
+        maxSendSats,
+        changeSats: rawChange2,
+        dustAbsorbedSats: 0,
+        insufficient: false,
+      };
+    }
+
+    // No viable change output; check 1-output fee (any remaining dust < 0.01 XCCX absorbed into fee)
+    const rem1 = totalSats - sendSats - fee1Out;
+    if (rem1 < 0) {
+      return {
+        utxos,
+        totalSats,
+        sendSats,
+        estBytes: bytes1Out,
+        feeSats: fee1Out,
+        maxSendSats,
+        changeSats: 0,
+        dustAbsorbedSats: 0,
+        insufficient: true,
+      };
+    }
+
+    return {
+      utxos,
+      totalSats,
+      sendSats,
+      estBytes: bytes1Out,
+      feeSats: fee1Out + rem1,
+      maxSendSats,
+      changeSats: 0,
+      dustAbsorbedSats: rem1,
+      insufficient: false,
+    };
+  }
+
+  function pruneStaleCoinControlSelection() {
+    if (!state.coinControl || state.coinControl.selectedKeys.size === 0) return;
+    const valid = new Set(state.utxos.map((u) => utxoOutpointKey(u)));
+    Array.from(state.coinControl.selectedKeys).forEach((k) => {
+      if (!valid.has(k)) state.coinControl.selectedKeys.delete(k);
+    });
+  }
+
+  function renderSendCoinControlSummary() {
+    const btn = $('btn-open-coin-control');
+    const box = $('send-cc-summary');
+    const modeHint = $('send-mode-hint');
+    if (!btn || !box) return;
+
+    const cc = state.coinControl;
+    const sendAmt = $('send-amount') ? Number($('send-amount').value) : 0;
+    const plan = computeCoinControlPlan(cc.selectedKeys, sendAmt);
+    const active = plan.utxos.length > 0;
+
+    btn.classList.toggle('is-active', active);
+    btn.textContent = active
+      ? `Coin Control (${plan.utxos.length} UTXO${plan.utxos.length === 1 ? '' : 's'})`
+      : 'Coin Control…';
+
+    box.hidden = !active;
+    if (modeHint) {
+      clearNode(modeHint);
+      if (active) {
+        modeHint.appendChild(document.createTextNode('Coin Control raw tx signed locally via '));
+        modeHint.appendChild(el('code', '', '127.0.0.1'));
+        modeHint.appendChild(document.createTextNode(' RPC'));
+      } else {
+        modeHint.appendChild(document.createTextNode('Broadcasts via local '));
+        modeHint.appendChild(el('code', '', '127.0.0.1'));
+        modeHint.appendChild(document.createTextNode(' RPC'));
+      }
+    }
+
+    if (!active) return;
+
+    $('send-cc-count').textContent = `${plan.utxos.length} UTXO${plan.utxos.length === 1 ? '' : 's'} · ~${plan.estBytes} B`;
+    $('send-cc-total').textContent = `${fmtAmount(fromSats(plan.totalSats), 8)} XCCX`;
+    $('send-cc-fee').textContent = `${fmtAmount(fromSats(plan.feeSats), 8)} XCCX`;
+    $('send-cc-after-fee').textContent = `${fmtAmount(fromSats(plan.maxSendSats), 8)} XCCX`;
+
+    const changeEl = $('send-cc-change');
+    if (plan.insufficient) {
+      changeEl.textContent = 'Insufficient selected';
+      changeEl.className = 'status-err';
+    } else if (plan.sendSats <= 0) {
+      changeEl.textContent = 'Enter amount';
+      changeEl.className = '';
+    } else if (plan.changeSats > 0) {
+      changeEl.textContent = `${fmtAmount(fromSats(plan.changeSats), 8)} XCCX`;
+      changeEl.className = 'status-ok';
+    } else if (plan.dustAbsorbedSats > 0) {
+      changeEl.textContent = `0 (+${fmtAmount(fromSats(plan.dustAbsorbedSats), 8)} dust→fee)`;
+      changeEl.className = 'status-caution';
+    } else {
+      changeEl.textContent = '0.00000000 XCCX (exact)';
+      changeEl.className = 'status-ok';
+    }
+
+    const changeAddrRow = $('send-cc-change-addr-row');
+    if (changeAddrRow) {
+      const ca = (cc.changeAddress || '').trim();
+      changeAddrRow.hidden = !ca;
+      if (ca) $('send-cc-change-addr').textContent = ca;
+    }
+  }
+
+  function getFilteredSortedCoinControlUtxos() {
+    const q = (state.coinControl.search || '').trim().toLowerCase();
+    const sortMode = state.coinControl.sort || 'amount-desc';
+    const list = state.utxos.filter((u) => {
+      if (!u || !u.txid) return false;
+      if (!q) return true;
+      const lbl = getAddressLabel(u.address || '');
+      return `${u.address || ''} ${lbl} ${u.txid || ''}:${u.vout}`.toLowerCase().includes(q);
+    });
+    list.sort((a, b) => {
+      const amtA = Number(a.amount || 0);
+      const amtB = Number(b.amount || 0);
+      const confA = Number(a.confirmations || 0);
+      const confB = Number(b.confirmations || 0);
+      if (sortMode === 'amount-asc') return amtA - amtB || confB - confA;
+      if (sortMode === 'confs-desc') return confB - confA || amtB - amtA;
+      if (sortMode === 'confs-asc') return confA - confB || amtB - amtA;
+      return amtB - amtA || confB - confA;
+    });
+    return list;
+  }
+
+  function renderCoinControlModal() {
+    const cc = state.coinControl;
+    const sendAmt = $('send-amount') ? Number($('send-amount').value) : 0;
+    const plan = computeCoinControlPlan(cc.draftKeys, sendAmt);
+
+    $('cc-stat-count').textContent = fmtInt(plan.utxos.length);
+    $('cc-stat-bytes').textContent = plan.utxos.length ? `~${fmtInt(plan.estBytes)} bytes est.` : '0 bytes est.';
+    $('cc-stat-amount').textContent = `${fmtAmount(fromSats(plan.totalSats), 8)} XCCX`;
+    $('cc-stat-total-avail').textContent = `of ${fmtInt(state.utxos.length)} UTXO${state.utxos.length === 1 ? '' : 's'}`;
+    $('cc-stat-fee').textContent = `${fmtAmount(fromSats(plan.feeSats), 8)} XCCX`;
+    $('cc-stat-feerate').textContent = `${fmtAmount(fromSats(getBaseFeePerKbSats()), 4)} XCCX/kB min`;
+
+    const afterEl = $('cc-stat-after');
+    const changeSubEl = $('cc-stat-change');
+    if (plan.insufficient) {
+      afterEl.textContent = `${fmtAmount(fromSats(plan.maxSendSats), 8)} XCCX`;
+      afterEl.className = 'mono tabular status-err';
+      changeSubEl.textContent = 'Selected < Send amount + fee';
+      changeSubEl.className = 'metric-sub mono tabular status-err';
+    } else if (plan.sendSats > 0 && plan.utxos.length > 0) {
+      afterEl.textContent = `${fmtAmount(fromSats(plan.changeSats), 8)} XCCX`;
+      afterEl.className = 'mono tabular status-ok';
+      changeSubEl.textContent =
+        plan.dustAbsorbedSats > 0
+          ? `Dust (+${fmtAmount(fromSats(plan.dustAbsorbedSats), 6)}) added to fee`
+          : 'Estimated change returned';
+      changeSubEl.className = 'metric-sub mono tabular';
+    } else {
+      afterEl.textContent = `${fmtAmount(fromSats(plan.maxSendSats), 8)} XCCX`;
+      afterEl.className = 'mono tabular';
+      changeSubEl.textContent = 'Max sendable after fee';
+      changeSubEl.className = 'metric-sub mono tabular';
+    }
+
+    const visible = getFilteredSortedCoinControlUtxos();
+    const tbody = $('cc-utxo-tbody');
+    clearNode(tbody);
+
+    const checkAll = $('cc-check-all');
+    if (checkAll) {
+      const allVisibleSelected =
+        visible.length > 0 && visible.every((u) => cc.draftKeys.has(utxoOutpointKey(u)));
+      checkAll.checked = allVisibleSelected;
+      checkAll.indeterminate =
+        !allVisibleSelected && visible.some((u) => cc.draftKeys.has(utxoOutpointKey(u)));
+    }
+
+    if (!visible.length) {
+      const tr = document.createElement('tr');
+      const td = el(
+        'td',
+        'empty-cell',
+        state.utxos.length ? 'No UTXOs match your filter.' : 'No spendable UTXOs found in wallet.'
+      );
+      td.colSpan = 6;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    visible.slice(0, 400).forEach((u) => {
+      const key = utxoOutpointKey(u);
+      const selected = cc.draftKeys.has(key);
+      const confs = Number(u.confirmations || 0);
+      const stakeMat = getUtxoStakeMaturity(u, nowSec);
+
+      const tr = el('tr', `cc-row${selected ? ' is-selected' : ''}`);
+      const chkTd = el('td', 'cc-col-check');
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = selected;
+      chk.setAttribute('aria-label', `Select UTXO ${shortHash(u.txid, 8, 6)}:${u.vout}`);
+      chk.addEventListener('click', (e) => e.stopPropagation());
+      chk.addEventListener('change', () => {
+        if (chk.checked) cc.draftKeys.add(key);
+        else cc.draftKeys.delete(key);
+        renderCoinControlModal();
+      });
+      chkTd.appendChild(chk);
+      tr.appendChild(chkTd);
+
+      const addrTd = document.createElement('td');
+      const lbl = getAddressLabel(u.address || '');
+      const addrWrap = el('div', 'addr-cell');
+      if (lbl) addrWrap.appendChild(el('span', 'addr-label', lbl));
+      addrWrap.appendChild(
+        el('span', `mono ${isInternalAddress(u.address || '') ? 'status-ok' : ''}`, shortHash(u.address || '', 12, 8))
+      );
+      addrTd.title = u.address || '';
+      addrTd.appendChild(addrWrap);
+      tr.appendChild(addrTd);
+
+      const outTd = el('td', 'mono', `${shortHash(u.txid || '', 10, 6)}:${u.vout}`);
+      outTd.title = `${u.txid}:${u.vout}`;
+      tr.appendChild(outTd);
+
+      tr.appendChild(el('td', 'num mono tabular', fmtInt(confs)));
+      const matTd = document.createElement('td');
+      const matWrap = el('span', 'maturity-cell');
+      matWrap.title = stakeMat.tooltip;
+      matWrap.appendChild(createMaturityPinwheel(stakeMat.progress, stakeMat.target, stakeMat.tooltip));
+      matWrap.appendChild(el('span', stakeMat.statusClass, stakeMat.label));
+      matTd.appendChild(matWrap);
+      tr.appendChild(matTd);
+      tr.appendChild(el('td', 'num mono tabular', fmtAmount(Number(u.amount || 0), 8)));
+
+      tr.addEventListener('click', () => {
+        if (cc.draftKeys.has(key)) cc.draftKeys.delete(key);
+        else cc.draftKeys.add(key);
+        renderCoinControlModal();
+      });
+
+      tbody.appendChild(tr);
+    });
+  }
+
+  function openCoinControlModal() {
+    const cc = state.coinControl;
+    cc.draftKeys = new Set(cc.selectedKeys);
+    if ($('cc-search')) $('cc-search').value = cc.search || '';
+    if ($('cc-sort')) $('cc-sort').value = cc.sort || 'amount-desc';
+    if ($('cc-change-addr')) $('cc-change-addr').value = cc.changeAddress || '';
+    renderCoinControlModal();
+    openModal('modal-coin-control');
+  }
+
+  function applyCoinControlSelection(useMax) {
+    const cc = state.coinControl;
+    const changeAddr = $('cc-change-addr') ? $('cc-change-addr').value.trim() : '';
+    cc.selectedKeys = new Set(cc.draftKeys);
+    cc.changeAddress = changeAddr;
+    closeModal('modal-coin-control');
+
+    if (useMax && cc.selectedKeys.size > 0) {
+      const plan = computeCoinControlPlan(cc.selectedKeys, 0);
+      if (plan.maxSendSats > 0 && $('send-amount')) {
+        $('send-amount').value = fromSats(plan.maxSendSats).toFixed(8);
+      } else {
+        showToast('Selected UTXOs do not exceed the minimum network fee (0.01 XCCX).', 'err');
+      }
+    }
+
+    renderSendCoinControlSummary();
+    if (cc.selectedKeys.size > 0) {
+      showToast(
+        `Coin Control: ${cc.selectedKeys.size} UTXO${cc.selectedKeys.size === 1 ? '' : 's'} selected.`,
+        'ok'
+      );
     }
   }
 
@@ -1235,9 +1750,14 @@
       $('ov-lock-state').className = `metric-sub ${state.walletEncryptedPendingRestart ? 'status-ok' : ''}`;
     }
 
-    // Send view hints
+    // Send view hints & Coin Control summary
     $('send-available-hint').textContent = `Available: ${fmtAmount(avail, 8)} XCCX`;
-    $('send-fee-rate').textContent = fmtAmount(Number(info.paytxfee || 0), 6);
+    $('send-fee-rate').textContent = fmtAmount(Math.max(0.01, Number(info.paytxfee || 0)), 6);
+    renderSendCoinControlSummary();
+    const ccModal = $('modal-coin-control');
+    if (ccModal && !ccModal.hidden) {
+      renderCoinControlModal();
+    }
 
     // Overview recent transactions
     renderTxTable($('ov-tx-tbody'), state.transactions.slice(0, 8), false);
@@ -1257,6 +1777,75 @@
     return tx.category || 'Transfer';
   }
 
+  function createMaturityPinwheel(confs, target, tooltipText) {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const safeTarget = Math.max(1, Number(target || 3));
+    const safeConfs = Math.max(0, Number(confs || 0));
+    const ratio = Math.min(1, safeConfs / safeTarget);
+    const isMature = ratio >= 1;
+    const litBlades = isMature
+      ? 6
+      : safeConfs <= 0
+        ? 0
+        : Math.min(5, Math.max(1, Math.round(ratio * 6)));
+
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute(
+      'class',
+      `maturity-pinwheel${isMature ? ' is-mature' : safeConfs > 0 ? ' is-maturing' : ' is-unconfirmed'}`
+    );
+    svg.setAttribute('viewBox', '0 0 18 18');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('aria-label', tooltipText || `${safeConfs}/${safeTarget} confirmations`);
+
+    const titleEl = document.createElementNS(svgNS, 'title');
+    titleEl.textContent = tooltipText || `${safeConfs}/${safeTarget} confirmations`;
+    svg.appendChild(titleEl);
+
+    const cx = 9;
+    const cy = 9;
+    const R = 7.4;
+    const rCtrl = 4.35;
+    const bend = 0.36;
+
+    for (let i = 0; i < 6; i += 1) {
+      const a0 = -Math.PI / 2 + i * (Math.PI / 3);
+      const a1 = a0 + Math.PI / 3;
+      const x0 = cx + R * Math.cos(a0);
+      const y0 = cy + R * Math.sin(a0);
+      const x1 = cx + R * Math.cos(a1);
+      const y1 = cy + R * Math.sin(a1);
+      const c0x = cx + rCtrl * Math.cos(a0 + bend);
+      const c0y = cy + rCtrl * Math.sin(a0 + bend);
+      const c1x = cx + rCtrl * Math.cos(a1 + bend);
+      const c1y = cy + rCtrl * Math.sin(a1 + bend);
+
+      const d =
+        `M ${cx} ${cy} ` +
+        `Q ${c0x.toFixed(2)} ${c0y.toFixed(2)} ${x0.toFixed(2)} ${y0.toFixed(2)} ` +
+        `A ${R} ${R} 0 0 1 ${x1.toFixed(2)} ${y1.toFixed(2)} ` +
+        `Q ${c1x.toFixed(2)} ${c1y.toFixed(2)} ${cx} ${cy} Z`;
+
+      const blade = document.createElementNS(svgNS, 'path');
+      blade.setAttribute('d', d);
+      blade.setAttribute('class', i < litBlades ? 'pw-blade is-lit' : 'pw-blade');
+      svg.appendChild(blade);
+    }
+
+    const hub = document.createElementNS(svgNS, 'circle');
+    hub.setAttribute('cx', String(cx));
+    hub.setAttribute('cy', String(cy));
+    hub.setAttribute('r', '2.05');
+    hub.setAttribute(
+      'class',
+      isMature ? 'pw-hub is-mature' : safeConfs > 0 ? 'pw-hub is-maturing' : 'pw-hub'
+    );
+    svg.appendChild(hub);
+
+    return svg;
+  }
+
   function renderTxTable(tbody, list, includeTxid) {
     clearNode(tbody);
     const colSpan = includeTxid ? 6 : 5;
@@ -1274,8 +1863,24 @@
       const cat = txCategoryLabel(tx);
       const amt = Number(tx.amount || 0);
       const amtClass = amt > 0 ? 'status-ok' : amt < 0 ? 'status-warn' : '';
+      const confs = Math.max(0, Number(tx.confirmations || 0));
+      const isCoinbaseOrStake =
+        tx.category === 'generate' || tx.category === 'immature' || Boolean(tx.generated);
+      // XCCX consensus: nCoinbaseMaturity = 100 blocks; Qt RecommendedNumConfirmations = 3 blocks
+      const targetConfs = isCoinbaseOrStake ? 100 : 3;
+      const tipText =
+        confs >= targetConfs
+          ? `${isCoinbaseOrStake ? 'Mature' : 'Confirmed'} (${fmtInt(confs)} confirmations)`
+          : confs === 0
+            ? `Unconfirmed (0 / ${targetConfs} confirmations)`
+            : `${isCoinbaseOrStake ? 'Maturing' : 'Confirming'} (${fmtInt(confs)} / ${targetConfs} confirmations)`;
 
-      tr.appendChild(el('td', '', cat));
+      const typeTd = document.createElement('td');
+      const typeWrap = el('span', 'maturity-cell');
+      typeWrap.appendChild(createMaturityPinwheel(confs, targetConfs, tipText));
+      typeWrap.appendChild(el('span', '', cat));
+      typeTd.appendChild(typeWrap);
+      tr.appendChild(typeTd);
 
       const addrTd = document.createElement('td');
       addrTd.appendChild(renderAddressButton(tx.address || '', false));
@@ -1441,16 +2046,23 @@
       return;
     }
 
+    const nowSec = Math.floor(Date.now() / 1000);
     list.slice(0, 250).forEach((u) => {
       const tr = document.createElement('tr');
       const confs = Number(u.confirmations || 0);
-      const mature = confs >= 56; // ~1h min stake age at ~64s blocks
+      const stakeMat = getUtxoStakeMaturity(u, nowSec);
       const addrTd = document.createElement('td');
       addrTd.appendChild(renderAddressButton(u.address || '', false));
       tr.appendChild(addrTd);
       tr.appendChild(el('td', 'mono', `${shortHash(u.txid || '', 10, 6)}:${u.vout}`));
       tr.appendChild(el('td', 'num mono tabular', fmtInt(confs)));
-      tr.appendChild(el('td', mature ? 'status-ok' : 'status-warn', mature ? 'Stake-ready' : 'Maturing'));
+      const matTd = document.createElement('td');
+      const matWrap = el('span', 'maturity-cell');
+      matWrap.title = stakeMat.tooltip;
+      matWrap.appendChild(createMaturityPinwheel(stakeMat.progress, stakeMat.target, stakeMat.tooltip));
+      matWrap.appendChild(el('span', stakeMat.statusClass, stakeMat.label));
+      matTd.appendChild(matWrap);
+      tr.appendChild(matTd);
       tr.appendChild(el('td', 'num mono tabular', fmtAmount(Number(u.amount || 0), 4)));
       tbody.appendChild(tr);
     });
@@ -1811,14 +2423,28 @@
           window.clearInterval(state.pollTimer);
           state.pollTimer = null;
         }
-        if (state.info) {
-          state.info.unlocked_until = 0;
+        if (state.previewMode) {
+          if (state.info) {
+            state.info.unlocked_until = 0;
+          }
+        } else {
+          // encryptwallet stops blockchaincoinxd cleanly; mark disconnected & omit unlocked_until
+          // so stale Unlock / Unlock for Staking buttons cannot fire against a stopped daemon.
+          state.connected = false;
+          if (state.info) {
+            delete state.info.unlocked_until;
+          }
+          $('connection-banner').hidden = false;
+          $('connection-banner-title').textContent = 'wallet.dat Encrypted — Restart Required';
+          $('connection-banner-text').textContent =
+            'blockchaincoinx has flushed your encrypted wallet.dat and stopped cleanly. Close this window and reopen PhoeniX to unlock your wallet.';
+          $('btn-retry-conn').hidden = true;
         }
 
         $('encrypt-form-step').hidden = true;
         $('encrypt-success-step').hidden = false;
         $('encrypt-success-msg').textContent = message;
-        $('sidebar-conn-state').textContent = 'Encrypted';
+        $('sidebar-conn-state').textContent = 'Encrypted (Restart)';
         renderAll();
         showToast('wallet.dat encrypted — daemon stopping cleanly.', 'ok');
         if (!state.previewMode) {
@@ -2054,9 +2680,12 @@
       if ($('resync-local-path')) $('resync-local-path').value = '';
       if ($('resync-local-sha')) $('resync-local-sha').value = '';
       if ($('resync-local-info')) {
-        $('resync-local-info').classList.remove('is-ok');
-        $('resync-local-info').innerHTML =
-          'Click Browse… to pick your downloaded <code>.tar.gz</code> archive (never deleted after extraction).';
+        const infoEl = $('resync-local-info');
+        infoEl.classList.remove('is-ok');
+        clearNode(infoEl);
+        infoEl.appendChild(document.createTextNode('Click Browse… to pick your downloaded '));
+        infoEl.appendChild(el('code', '', '.tar.gz'));
+        infoEl.appendChild(document.createTextNode(' archive (never deleted after extraction).'));
       }
       if ($('resync-ack')) $('resync-ack').checked = false;
       $('resync-config-step').hidden = false;
@@ -2361,6 +2990,7 @@
           '  getdifficulty | getcheckpoint | getmininginfo | getnettotals',
           '  getblockcount | getbestblockhash | getblockhash <height> | getblock <hash>',
           '  getrawmempool | getrawtransaction <txid> [verbose] | decoderawtransaction <hex>',
+          '  createrawtransaction <inputs> <outputs> | signrawtransaction <hex> | sendrawtransaction <hex>',
           '  getbalance | listunspent | listtransactions [account] [count] | gettransaction <txid>',
           '  listreceivedbyaddress | listaddressgroupings | getnewaddress | validateaddress <addr>',
           '  dumpprivkey <addr> | importprivkey <wif> [label] [rescan] | dumpwallet <file> | importwallet <file> | backupwallet <file>',
@@ -2401,7 +3031,8 @@
       if (!parsed) return;
 
       const { method, params } = parsed;
-      const isSensitive = method === 'walletpassphrase' || method === 'importprivkey';
+      const isSensitive =
+        method === 'walletpassphrase' || method === 'walletpassphrasechange' || method === 'importprivkey';
       const displayCmd = isSensitive ? `${method} ********` : trimmed;
 
       if (!isSensitive && (consoleHistory.length === 0 || consoleHistory[consoleHistory.length - 1] !== trimmed)) {
@@ -2603,10 +3234,129 @@
     });
     setSecretMasked($('unlock-passphrase'), true);
 
+    // Coin Control modal & Send view wiring
+    if ($('btn-open-coin-control')) {
+      $('btn-open-coin-control').addEventListener('click', () => openCoinControlModal());
+    }
+    if ($('btn-cc-edit')) {
+      $('btn-cc-edit').addEventListener('click', () => openCoinControlModal());
+    }
+    if ($('btn-cc-clear')) {
+      $('btn-cc-clear').addEventListener('click', () => {
+        state.coinControl.selectedKeys.clear();
+        state.coinControl.changeAddress = '';
+        renderSendCoinControlSummary();
+        showToast('Coin Control cleared (automatic UTXO selection restored).', 'ok');
+      });
+    }
+    if ($('btn-cc-use-max')) {
+      $('btn-cc-use-max').addEventListener('click', () => {
+        const plan = computeCoinControlPlan(state.coinControl.selectedKeys, 0);
+        if (plan.maxSendSats > 0 && $('send-amount')) {
+          $('send-amount').value = fromSats(plan.maxSendSats).toFixed(8);
+          renderSendCoinControlSummary();
+        } else {
+          showToast('Selected UTXOs do not exceed the minimum network fee (0.01 XCCX).', 'err');
+        }
+      });
+    }
+    if ($('btn-cc-refresh')) {
+      $('btn-cc-refresh').addEventListener('click', async () => {
+        if (!state.previewMode) {
+          await refreshAll();
+        }
+        renderCoinControlModal();
+      });
+    }
+    if ($('cc-search')) {
+      $('cc-search').addEventListener('input', (e) => {
+        state.coinControl.search = e.target.value || '';
+        renderCoinControlModal();
+      });
+    }
+    if ($('cc-sort')) {
+      $('cc-sort').addEventListener('change', (e) => {
+        state.coinControl.sort = e.target.value || 'amount-desc';
+        renderCoinControlModal();
+      });
+    }
+    if ($('cc-check-all')) {
+      $('cc-check-all').addEventListener('change', (e) => {
+        const visible = getFilteredSortedCoinControlUtxos();
+        if (e.target.checked) {
+          visible.forEach((u) => state.coinControl.draftKeys.add(utxoOutpointKey(u)));
+        } else {
+          visible.forEach((u) => state.coinControl.draftKeys.delete(utxoOutpointKey(u)));
+        }
+        renderCoinControlModal();
+      });
+    }
+    if ($('btn-cc-select-all')) {
+      $('btn-cc-select-all').addEventListener('click', () => {
+        getFilteredSortedCoinControlUtxos().forEach((u) =>
+          state.coinControl.draftKeys.add(utxoOutpointKey(u))
+        );
+        renderCoinControlModal();
+      });
+    }
+    if ($('btn-cc-select-mature')) {
+      $('btn-cc-select-mature').addEventListener('click', () => {
+        const nowSec = Math.floor(Date.now() / 1000);
+        state.coinControl.draftKeys.clear();
+        getFilteredSortedCoinControlUtxos().forEach((u) => {
+          if (getUtxoStakeMaturity(u, nowSec).mature) {
+            state.coinControl.draftKeys.add(utxoOutpointKey(u));
+          }
+        });
+        renderCoinControlModal();
+      });
+    }
+    if ($('btn-cc-select-none')) {
+      $('btn-cc-select-none').addEventListener('click', () => {
+        state.coinControl.draftKeys.clear();
+        renderCoinControlModal();
+      });
+    }
+    if ($('btn-cc-change-clear')) {
+      $('btn-cc-change-clear').addEventListener('click', () => {
+        if ($('cc-change-addr')) $('cc-change-addr').value = '';
+      });
+    }
+    if ($('btn-cc-apply')) {
+      $('btn-cc-apply').addEventListener('click', () => applyCoinControlSelection(false));
+    }
+    if ($('btn-cc-apply-max')) {
+      $('btn-cc-apply-max').addEventListener('click', () => applyCoinControlSelection(true));
+    }
+    if ($('send-amount')) {
+      $('send-amount').addEventListener('input', () => renderSendCoinControlSummary());
+    }
+    $('form-send').addEventListener('reset', () => {
+      state.coinControl.selectedKeys.clear();
+      state.coinControl.changeAddress = '';
+      window.setTimeout(() => {
+        const hint = $('send-addr-status');
+        if (hint) {
+          hint.textContent = 'Validated locally via daemon before sending.';
+          hint.className = 'field-hint';
+        }
+        renderSendCoinControlSummary();
+      }, 0);
+    });
+
     // Validate address
     $('btn-validate-addr').addEventListener('click', async () => {
       const addr = $('send-address').value.trim();
       if (!addr) return;
+      if (state.previewMode) {
+        const ok = /^[1-9A-HJ-NP-Za-km-z]{26,38}$/.test(addr);
+        const hint = $('send-addr-status');
+        hint.textContent = ok
+          ? 'Preview: Valid XCCX address format.'
+          : 'Preview: Invalid Base58 address format.';
+        hint.className = `field-hint ${ok ? 'status-ok' : 'status-err'}`;
+        return;
+      }
       try {
         const res = await rpc('validateaddress', [addr]);
         const hint = $('send-addr-status');
@@ -2640,37 +3390,194 @@
         showToast('Enter a valid recipient address and positive amount.', 'err');
         return;
       }
-      try {
-        const valid = await rpc('validateaddress', [address]);
-        if (!valid || !valid.isvalid) {
-          showToast('Daemon rejected recipient address as invalid.', 'err');
+      if (!state.previewMode) {
+        try {
+          const valid = await rpc('validateaddress', [address]);
+          if (!valid || !valid.isvalid) {
+            showToast('Daemon rejected recipient address as invalid.', 'err');
+            return;
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Address check failed.', 'err');
           return;
         }
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Address check failed.', 'err');
-        return;
       }
-      state.pendingSend = { address, amount, comment };
+
+      const cc = state.coinControl;
+      const useCoinControl = cc.selectedKeys.size > 0;
+      let ccPlan = null;
+      let customChangeAddr = '';
+
+      if (useCoinControl) {
+        ccPlan = computeCoinControlPlan(cc.selectedKeys, amount);
+        if (!ccPlan.utxos.length) {
+          showToast('Selected UTXOs are no longer available. Please re-select inputs in Coin Control.', 'err');
+          renderSendCoinControlSummary();
+          return;
+        }
+        if (ccPlan.insufficient) {
+          showToast(
+            `Selected UTXOs (${fmtAmount(fromSats(ccPlan.totalSats), 8)} XCCX) cannot cover amount + network fee (${fmtAmount(fromSats(ccPlan.feeSats), 8)} XCCX).`,
+            'err'
+          );
+          return;
+        }
+        customChangeAddr = (cc.changeAddress || '').trim();
+        if (ccPlan.changeSats > 0 && customChangeAddr) {
+          if (customChangeAddr === address) {
+            showToast('Custom change address cannot be the same as the recipient address.', 'err');
+            return;
+          }
+          if (!state.previewMode) {
+            try {
+              const validChg = await rpc('validateaddress', [customChangeAddr]);
+              if (!validChg || !validChg.isvalid) {
+                showToast('Daemon rejected your custom Coin Control change address as invalid.', 'err');
+                return;
+              }
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : 'Change address validation failed.', 'err');
+              return;
+            }
+          }
+        }
+      }
+
+      state.pendingSend = {
+        address,
+        amount: fromSats(toSats(amount)),
+        comment,
+        useCoinControl,
+        ccPlan,
+        customChangeAddr,
+      };
       const lbl = getAddressLabel(address);
       $('confirm-send-addr').textContent = lbl ? `${lbl} (${address})` : address;
-      $('confirm-send-amount').textContent = `${fmtAmount(amount, 8)} XCCX`;
+      $('confirm-send-amount').textContent = `${fmtAmount(fromSats(toSats(amount)), 8)} XCCX`;
       $('confirm-send-comment').textContent = comment || '(None)';
+
+      const inputsRow = $('confirm-send-inputs-row');
+      const feeRow = $('confirm-send-fee-row');
+      const changeRow = $('confirm-send-change-row');
+      if (useCoinControl && ccPlan) {
+        if (inputsRow) inputsRow.hidden = false;
+        if (feeRow) feeRow.hidden = false;
+        if (changeRow) changeRow.hidden = false;
+        $('confirm-send-inputs').textContent = `${ccPlan.utxos.length} UTXO${ccPlan.utxos.length === 1 ? '' : 's'} (${fmtAmount(fromSats(ccPlan.totalSats), 8)} XCCX)`;
+        $('confirm-send-fee').textContent =
+          ccPlan.dustAbsorbedSats > 0
+            ? `${fmtAmount(fromSats(ccPlan.feeSats), 8)} XCCX (incl. ${fmtAmount(fromSats(ccPlan.dustAbsorbedSats), 8)} dust)`
+            : `${fmtAmount(fromSats(ccPlan.feeSats), 8)} XCCX (~${ccPlan.estBytes} B)`;
+        $('confirm-send-change').textContent =
+          ccPlan.changeSats > 0
+            ? `${fmtAmount(fromSats(ccPlan.changeSats), 8)} XCCX → ${customChangeAddr || 'New wallet change address'}`
+            : 'None (exact spend)';
+      } else {
+        if (inputsRow) inputsRow.hidden = true;
+        if (feeRow) feeRow.hidden = true;
+        if (changeRow) changeRow.hidden = true;
+      }
+
       openModal('modal-confirm-send');
     });
 
+    async function buildSignAndBroadcastCoinControl(pending) {
+      const { address, ccPlan, customChangeAddr } = pending;
+      const inputs = ccPlan.utxos.map((u) => ({ txid: u.txid, vout: u.vout }));
+      const totalSats = ccPlan.totalSats;
+      const sendSats = ccPlan.sendSats;
+
+      let changeAddr = customChangeAddr;
+      let feeSats = ccPlan.feeSats;
+      let changeSats = ccPlan.changeSats;
+
+      const buildOutputs = async (cSats) => {
+        const outs = {};
+        outs[address] = fromSats(sendSats);
+        if (cSats >= DUST_CHANGE_SATS) {
+          if (!changeAddr) {
+            changeAddr = String(await rpc('getnewaddress', [''])).trim();
+            if (changeAddr === address) {
+              changeAddr = String(await rpc('getnewaddress', [''])).trim();
+            }
+          }
+          if (!changeAddr || changeAddr === address) {
+            throw new Error('Unable to allocate a distinct wallet change address.');
+          }
+          outs[changeAddr] = fromSats(cSats);
+        }
+        return outs;
+      };
+
+      // Pass 1: build & sign to measure exact serialized transaction size
+      let outputs = await buildOutputs(changeSats);
+      let rawHex = String(await rpc('createrawtransaction', [inputs, outputs]));
+      let signed = await rpc('signrawtransaction', [rawHex]);
+      if (!signed || !signed.complete || typeof signed.hex !== 'string') {
+        throw new Error(
+          'Transaction could not be signed completely. Ensure wallet is unlocked for spending (not staking-only).'
+        );
+      }
+
+      // Pass 2: verify exact byte length against XCCX MIN_TX_FEE per 1000B and re-sign if boundary crossed
+      const exactBytes = Math.ceil(signed.hex.length / 2);
+      const exactMinFeeSats = computeMinFeeSatsForBytes(exactBytes);
+      if (exactMinFeeSats > feeSats) {
+        const rem = totalSats - sendSats - exactMinFeeSats;
+        if (rem < 0) {
+          throw new Error(
+            `Signed transaction is ${exactBytes} bytes and requires ${fmtAmount(fromSats(exactMinFeeSats), 8)} XCCX fee. Reduce send amount or add another UTXO.`
+          );
+        }
+        changeSats = rem >= DUST_CHANGE_SATS ? rem : 0;
+        outputs = await buildOutputs(changeSats);
+        rawHex = String(await rpc('createrawtransaction', [inputs, outputs]));
+        signed = await rpc('signrawtransaction', [rawHex]);
+        if (!signed || !signed.complete || typeof signed.hex !== 'string') {
+          throw new Error('Failed to re-sign adjusted Coin Control transaction.');
+        }
+      }
+
+      return await rpc('sendrawtransaction', [signed.hex]);
+    }
+
     $('btn-confirm-send-exec').addEventListener('click', async () => {
       if (!state.pendingSend) return;
-      const { address, amount, comment } = state.pendingSend;
-      const params = comment ? [address, amount, comment] : [address, amount];
+      const pending = state.pendingSend;
+      const execBtn = $('btn-confirm-send-exec');
+      execBtn.disabled = true;
+      execBtn.textContent = 'Broadcasting…';
+
       try {
-        const txid = await rpc('sendtoaddress', params);
+        let txid;
+        if (state.previewMode) {
+          txid = 'preview9f4c2e1b8a7d6c5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2';
+        } else if (pending.useCoinControl && pending.ccPlan) {
+          txid = await buildSignAndBroadcastCoinControl(pending);
+        } else {
+          const params = pending.comment
+            ? [pending.address, pending.amount, pending.comment]
+            : [pending.address, pending.amount];
+          txid = await rpc('sendtoaddress', params);
+        }
         closeModal('modal-confirm-send');
         state.pendingSend = null;
+        state.coinControl.selectedKeys.clear();
+        state.coinControl.changeAddress = '';
         $('form-send').reset();
-        showToast(`Broadcast succeeded · txid ${shortHash(String(txid || ''), 12, 8)}`, 'ok');
-        refreshAll();
+        renderSendCoinControlSummary();
+        showToast(
+          `${state.previewMode ? 'Preview simulated' : 'Broadcast succeeded'} · txid ${shortHash(String(txid || ''), 12, 8)}`,
+          'ok'
+        );
+        if (!state.previewMode) {
+          refreshAll();
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Send failed.', 'err');
+      } finally {
+        execBtn.disabled = false;
+        execBtn.textContent = 'Broadcast Payment';
       }
     });
 

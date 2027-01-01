@@ -4,10 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>XCCX — BlockChainCoinX Local Wallet</title>
-  <link rel="icon" href="/favicon.ico" sizes="any" />
-  <link rel="shortcut icon" href="/favicon.ico" />
-  <link rel="icon" type="image/png" sizes="256x256" href="/xccx-desktop.png" />
-  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="./favicon.ico" sizes="any" />
+  <link rel="shortcut icon" href="./favicon.ico" />
+  <link rel="icon" type="image/png" sizes="256x256" href="./xccx-desktop.png" />
+  <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -269,11 +269,52 @@
         <section class="view" id="view-send" hidden>
           <div class="two-col-layout">
             <div class="panel">
-              <div class="panel-header">
-                <h2>Send XCCX</h2>
+              <div class="panel-header wrap-header">
+                <div class="send-header-left">
+                  <h2>Send XCCX</h2>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-open-coin-control" title="Manually choose which unspent outputs (UTXOs) to spend">
+                    Coin Control…
+                  </button>
+                </div>
                 <span class="meta-text mono tabular" id="send-available-hint">Available: —</span>
               </div>
               <form class="form-stack" id="form-send" novalidate>
+                <div class="cc-summary-box" id="send-cc-summary" hidden>
+                  <div class="cc-summary-head">
+                    <div class="cc-summary-title">
+                      <strong>Coin Control Active</strong>
+                      <span class="mono tabular" id="send-cc-count">0 UTXOs selected</span>
+                    </div>
+                    <div class="cc-summary-actions">
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-use-max">Use Max</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-edit">Inputs…</button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-clear">Clear</button>
+                    </div>
+                  </div>
+                  <div class="cc-summary-grid mono tabular">
+                    <div>
+                      <span class="cc-kv-label">Selected</span>
+                      <span id="send-cc-total">0.00000000 XCCX</span>
+                    </div>
+                    <div>
+                      <span class="cc-kv-label">Est. Fee</span>
+                      <span id="send-cc-fee">0.01000000 XCCX</span>
+                    </div>
+                    <div>
+                      <span class="cc-kv-label">After Fee</span>
+                      <span id="send-cc-after-fee">0.00000000 XCCX</span>
+                    </div>
+                    <div>
+                      <span class="cc-kv-label">Est. Change</span>
+                      <span id="send-cc-change">—</span>
+                    </div>
+                  </div>
+                  <div class="cc-summary-change-row" id="send-cc-change-addr-row" hidden>
+                    <span>Custom change address:</span>
+                    <span class="mono break-all" id="send-cc-change-addr"></span>
+                  </div>
+                </div>
+
                 <div class="field">
                   <label for="send-address">Recipient Address</label>
                   <div class="input-row">
@@ -297,7 +338,7 @@
                 <div class="summary-strip">
                   <span>Daemon fee rate: <strong class="mono tabular" id="send-fee-rate">—</strong> XCCX</span>
                   <span aria-hidden="true">·</span>
-                  <span>Broadcasts via local <code>127.0.0.1</code> RPC</span>
+                  <span id="send-mode-hint">Broadcasts via local <code>127.0.0.1</code> RPC</span>
                 </div>
 
                 <div class="form-actions">
@@ -313,10 +354,10 @@
               </div>
               <div class="prose-stack">
                 <p>Every outgoing transaction is signed exclusively inside your local <code>blockchaincoinxd</code> process. Private keys never leave <code>wallet.dat</code> and are never exposed to the browser.</p>
-                <p>If your wallet is encrypted, unlock it briefly for spending (not staking-only) before confirming a payment, then re-lock immediately afterward.</p>
+                <p>Use <strong>Coin Control</strong> to spend specific UTXOs (e.g. preserving mature staking inputs or consolidating outputs). If your wallet is encrypted, unlock it briefly for spending (not staking-only) before confirming, then re-lock afterward.</p>
                 <div class="kv-list">
                   <div class="kv-row"><span>Bridge Binding</span><span class="mono">127.0.0.1 (Loopback Only)</span></div>
-                  <div class="kv-row"><span>Key Exfiltration RPCs</span><span>Blocked by Bridge</span></div>
+                  <div class="kv-row"><span>UTXO Selection</span><span>Automatic or Manual Coin Control</span></div>
                   <div class="kv-row"><span>Address Verification</span><span>Daemon validateaddress</span></div>
                 </div>
               </div>
@@ -761,6 +802,9 @@
         <div class="kv-list">
           <div class="kv-row"><span>Recipient</span><span class="mono break-all" id="confirm-send-addr">—</span></div>
           <div class="kv-row"><span>Amount</span><span class="mono tabular strong-accent" id="confirm-send-amount">—</span></div>
+          <div class="kv-row" id="confirm-send-inputs-row" hidden><span>Coin Control Inputs</span><span class="mono tabular" id="confirm-send-inputs">—</span></div>
+          <div class="kv-row" id="confirm-send-fee-row" hidden><span>Network Fee</span><span class="mono tabular" id="confirm-send-fee">—</span></div>
+          <div class="kv-row" id="confirm-send-change-row" hidden><span>Change Output</span><span class="mono break-all tabular" id="confirm-send-change">—</span></div>
           <div class="kv-row"><span>Local Note</span><span id="confirm-send-comment">—</span></div>
         </div>
         <div class="form-actions">
@@ -905,6 +949,98 @@
         </div>
         <div class="form-actions" id="resync-done-actions" hidden>
           <button type="button" class="btn btn-primary" id="btn-resync-done">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: COIN CONTROL (UTXO SELECTION) -->
+  <div class="modal-backdrop" id="modal-coin-control" hidden>
+    <div class="modal modal-xl" role="dialog" aria-modal="true" aria-labelledby="modal-cc-title">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-cc-title">Coin Control — Select Unspent Outputs (UTXOs)</h3>
+        </div>
+        <div class="inline-form">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-refresh">Refresh UTXOs</button>
+          <button type="button" class="icon-btn" data-close-modal="modal-coin-control" aria-label="Close">×</button>
+        </div>
+      </div>
+
+      <div class="cc-modal-body">
+        <div class="cc-metrics">
+          <div class="cc-metric-cell">
+            <span class="metric-label">Selected Inputs</span>
+            <strong class="mono tabular" id="cc-stat-count">0</strong>
+            <span class="metric-sub mono tabular" id="cc-stat-bytes">0 bytes est.</span>
+          </div>
+          <div class="cc-metric-cell">
+            <span class="metric-label">Selected Amount</span>
+            <strong class="mono tabular strong-accent" id="cc-stat-amount">0.00000000 XCCX</strong>
+            <span class="metric-sub mono tabular" id="cc-stat-total-avail">of 0 UTXOs</span>
+          </div>
+          <div class="cc-metric-cell">
+            <span class="metric-label">Est. Network Fee</span>
+            <strong class="mono tabular" id="cc-stat-fee">0.00000000 XCCX</strong>
+            <span class="metric-sub mono tabular" id="cc-stat-feerate">0.01 XCCX/kB min</span>
+          </div>
+          <div class="cc-metric-cell">
+            <span class="metric-label">After Fee / Change</span>
+            <strong class="mono tabular" id="cc-stat-after">0.00000000 XCCX</strong>
+            <span class="metric-sub mono tabular" id="cc-stat-change">Max sendable</span>
+          </div>
+        </div>
+
+        <div class="cc-toolbar">
+          <input type="search" id="cc-search" class="input input-sm cc-search-input" placeholder="Filter by label, address, or txid…" autocomplete="off" />
+          <select id="cc-sort" class="input input-sm cc-sort-select" aria-label="Sort UTXOs">
+            <option value="amount-desc">Amount (High → Low)</option>
+            <option value="amount-asc">Amount (Low → High)</option>
+            <option value="confs-desc">Confirmations (High → Low)</option>
+            <option value="confs-asc">Confirmations (Low → High)</option>
+          </select>
+          <div class="cc-quick-btns">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-select-all">Select All</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-select-mature">Mature Only</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-select-none">Unselect All</button>
+          </div>
+        </div>
+
+        <div class="table-wrap cc-table-wrap">
+          <table class="data-table cc-table">
+            <thead>
+              <tr>
+                <th class="cc-col-check"><input type="checkbox" id="cc-check-all" aria-label="Toggle all visible UTXOs" /></th>
+                <th>Label &amp; Address</th>
+                <th>Outpoint</th>
+                <th class="num">Confs</th>
+                <th>Maturity</th>
+                <th class="num">Amount (XCCX)</th>
+              </tr>
+            </thead>
+            <tbody id="cc-utxo-tbody">
+              <tr>
+                <td colspan="6" class="empty-cell">No spendable UTXOs loaded.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="cc-change-section">
+          <div class="field">
+            <label for="cc-change-addr">Custom Change Address (Optional)</label>
+            <div class="input-row">
+              <input type="text" id="cc-change-addr" class="input input-sm mono" placeholder="Leave blank to automatically generate a fresh wallet change address" autocomplete="off" spellcheck="false" />
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-cc-change-clear">Reset</button>
+            </div>
+            <div class="field-hint" id="cc-change-hint">Dust change below 0.01 XCCX is automatically absorbed into the network fee to comply with XCCX relay rules.</div>
+          </div>
+        </div>
+
+        <div class="form-actions cc-modal-footer">
+          <button type="button" class="btn btn-primary" id="btn-cc-apply">Apply Selection</button>
+          <button type="button" class="btn btn-secondary" id="btn-cc-apply-max">Apply &amp; Use Max</button>
+          <button type="button" class="btn btn-secondary" data-close-modal="modal-coin-control">Cancel</button>
         </div>
       </div>
     </div>

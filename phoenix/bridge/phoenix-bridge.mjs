@@ -37,6 +37,9 @@ const ALLOWED_RPCS = new Set([
   'getrawmempool',
   'getrawtransaction',
   'decoderawtransaction',
+  'createrawtransaction',
+  'signrawtransaction',
+  'sendrawtransaction',
   'getbalance',
   'listaccounts',
   'getaddressesbyaccount',
@@ -237,7 +240,7 @@ function rpcCall(rpcPort, authHeader, method, params, preserveDups = false) {
         port: rpcPort,
         path: '/',
         method: 'POST',
-        timeout: 20_000,
+        timeout: 120_000,
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': String(payload.length),
@@ -471,8 +474,15 @@ async function main() {
         sendJson(res, 404, { error: 'Not found.' });
         return;
       }
-      const resolved = path.resolve(webUiDir, rel);
-      if (!resolved.startsWith(webUiDir + path.sep) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      const rawCandidate = path.resolve(webUiDir, rel);
+      let resolved;
+      try {
+        resolved = fs.realpathSync(rawCandidate);
+      } catch {
+        sendJson(res, 404, { error: 'Not found.' });
+        return;
+      }
+      if (!resolved.startsWith(webUiDir + path.sep) || !fs.statSync(resolved).isFile()) {
         sendJson(res, 404, { error: 'Not found.' });
         return;
       }

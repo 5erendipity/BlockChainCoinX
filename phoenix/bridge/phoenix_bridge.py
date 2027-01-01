@@ -11,7 +11,7 @@ Security invariants:
   - Strict Origin, Sec-Fetch-Site, and X-Requested-With checks (defeats CSRF).
   - Per-launch 256-bit bootstrap token exchanged into HttpOnly SameSite=Strict
     session cookie + memory-only session token (constant-time compare).
-  - Strict RPC method allowlist (blocks key-export & destructive RPCs).
+  - Strict RPC method allowlist (includes Coin Control raw-tx & Console RPCs; gates shutdown via /api/shutdown).
   - Preserves duplicate JSON keys emitted by XCCX json_spirit SMSG RPCs.
 """
 
@@ -57,6 +57,9 @@ ALLOWED_RPCS = frozenset({
     "getrawmempool",
     "getrawtransaction",
     "decoderawtransaction",
+    "createrawtransaction",
+    "signrawtransaction",
+    "sendrawtransaction",
     "getbalance",
     "listaccounts",
     "getaddressesbyaccount",
@@ -167,7 +170,7 @@ class RpcClient:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=120) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
@@ -295,6 +298,7 @@ def build_handler(
     allowed_origins = {f"http://127.0.0.1:{listen_port}", f"http://localhost:{listen_port}"}
     web_root_real = os.path.realpath(str(web_ui_dir))
     boot_state = {"consumed": False}
+    boot_lock = threading.Lock()
     labels_path = datadir / "phoenix-labels.json"
     bootstrap_status_path = datadir / "phoenix-bootstrap-status.json"
     labels_lock = threading.Lock()
@@ -418,10 +422,11 @@ def build_handler(
                 if body is None:
                     return
                 presented = str(body.get("token") or "")
-                if boot_state["consumed"] or not hmac.compare_digest(presented, boot_token):
-                    self._send_json(401, {"error": "Invalid or expired launch token."})
-                    return
-                boot_state["consumed"] = True
+                with boot_lock:
+                    if boot_state["consumed"] or not hmac.compare_digest(presented, boot_token):
+                        self._send_json(401, {"error": "Invalid or expired launch token."})
+                        return
+                    boot_state["consumed"] = True
                 cookie = f"phoenix_session={session_token}; HttpOnly; SameSite=Strict; Path=/"
                 self._send_json(200, {"ok": True, "sessionToken": session_token}, {"Set-Cookie": cookie})
                 return

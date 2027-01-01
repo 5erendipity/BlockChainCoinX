@@ -78,19 +78,25 @@ mkdir -p "$STAGE_DIR"
 
 log "Starting full Core bootstrap publish (datadir=$DATADIR, out=$OUT_DIR)"
 
-# 1. Cleanly stop full Core daemon (NEVER kill -9)
+# 1. Verify chain height >= MIN_HEIGHT before stopping, then cleanly stop daemon (NEVER kill -9)
+MIN_HEIGHT="${XCCX_MIN_HEIGHT:-1989000}"
 if systemctl is-active --quiet "$SERVICE_NAME"; then
-  log "Stopping $SERVICE_NAME cleanly for consistent LevelDB snapshot..."
+  CUR_HEIGHT="$(su - xccx -c "/home/xccx/blockchaincoinxd -datadir=$DATADIR getblockcount" 2>/dev/null | tr -dc '0-9' || true)"
+  if [ -z "$CUR_HEIGHT" ] || [ "$CUR_HEIGHT" -lt "$MIN_HEIGHT" ]; then
+    log "ERROR: Refusing to publish bootstrap (live height=${CUR_HEIGHT:-unknown} < $MIN_HEIGHT)."
+    exit 1
+  fi
+  log "Verified live height $CUR_HEIGHT >= $MIN_HEIGHT; stopping $SERVICE_NAME cleanly for consistent LevelDB snapshot..."
   systemctl stop "$SERVICE_NAME"
   DAEMON_STOPPED=1
-  for _ in $(seq 1 60); do
-    if ! pgrep -u xccx -x blockchaincoinxd >/dev/null 2>&1; then
+  for _ in $(seq 1 120); do
+    if ! pgrep -u xccx -f "[b]lockchaincoinxd" >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
-  if pgrep -u xccx -x blockchaincoinxd >/dev/null 2>&1; then
-    log "ERROR: blockchaincoinxd did not exit cleanly within 60s; aborting without force-kill."
+  if pgrep -u xccx -f "[b]lockchaincoinxd" >/dev/null 2>&1; then
+    log "ERROR: blockchaincoinxd did not exit cleanly within 120s; aborting without force-kill."
     exit 1
   fi
 fi
@@ -102,6 +108,11 @@ BLK_FILES=("$DATADIR"/blk*.dat)
 shopt -u nullglob
 if [ "${#BLK_FILES[@]}" -eq 0 ]; then
   log "ERROR: No blk*.dat files found in $DATADIR."
+  exit 1
+fi
+BLK1_BYTES="$(stat -c%s "$DATADIR/blk0001.dat" 2>/dev/null || echo 0)"
+if [ "$BLK1_BYTES" -lt 500000000 ]; then
+  log "ERROR: Refusing to publish bootstrap (blk0001.dat size ${BLK1_BYTES}B < 500MB)."
   exit 1
 fi
 
