@@ -10,16 +10,26 @@ This guide covers building the **BlockChainCoinX Core** 64-bit binaries (`blockc
 
 BlockChainCoinX Core is a legacy Bitcoin/NovaCoin-derived C++ codebase that requires specific library versions:
 
-| Dependency | Required Version | Recommended Prefix | Notes |
-| :--- | :--- | :--- | :--- |
-| **OpenSSL** | **`1.0.2u`** | `/usr/local/openssl-1.0.2` | **Required.** OpenSSL 1.1+ / 3.x removed direct struct access used by this codebase. Install in an isolated prefix so your OS OpenSSL is untouched. |
-| **Berkeley DB** | **`4.8.30.NC`** | `/usr/local/db-4.8` | Required for portable `wallet.dat` compatibility across Linux and Windows. |
-| **Boost** | **`1.65.1`** | `/usr/local/boost-1.65` | Required components: `system`, `filesystem`, `program_options`, `thread`, `chrono`. |
-| **LevelDB** | Bundled (`src/leveldb/`) | *(in-tree)* | Always compile the bundled LevelDB. Never link against system `libleveldb`. |
-| **MiniUPnPc** | `1.9+` / `2.x` *(optional)* | System or MXE | Enabled with `USE_UPNP=1`, disabled with `USE_UPNP=-`. |
-| **Qt** | **`5.15.x`** *(GUI only)* | System or static prefix | Only required for `blockchaincoinx-qt`. Static Qt 5.15 + static ICU produces a self-contained Linux binary. |
+| Dependency | Required Version | Upstream License | Recommended Prefix | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **OpenSSL** | **`1.0.2u`** | OpenSSL / SSLeay | `/usr/local/openssl-1.0.2` | **Required (EOL — isolated prefix only).** OpenSSL 1.1+ / 3.x removed direct struct access used by this codebase. Never replace your OS OpenSSL. |
+| **Berkeley DB** | **`4.8.30.NC`** | Sleepycat (pre-AGPL) | `/usr/local/db-4.8` | Required for portable `wallet.dat` compatibility across Linux and Windows. |
+| **Boost** | **`1.65.1`** | Boost Software 1.0 | `/usr/local/boost-1.65` | Required components: `system`, `filesystem`, `program_options`, `thread`, `chrono`. |
+| **LevelDB** | Bundled (`src/leveldb/`) | BSD-3-Clause | *(in-tree)* | Always compile the bundled LevelDB. Never link against system `libleveldb`. |
+| **MiniUPnPc** | `1.9+` / `2.x` *(optional)* | BSD-3-Clause | System or MXE | Enabled with `USE_UPNP=1`, disabled with `USE_UPNP=-`. |
+| **Qt** | **`5.15.x`** *(GUI only)* | LGPLv3 / GPLv3 | System or static prefix | Only required for `blockchaincoinx-qt`. Static Qt 5.15 + static ICU produces a self-contained Linux binary. |
 
 > `src/makefile.unix` defaults directly to `/usr/local/openssl-1.0.2`, `/usr/local/boost-1.65`, and `/usr/local/db-4.8`. You can override any path on the `make` command line (`OPENSSL_INCLUDE_PATH=...`, `BOOST_LIB_PATH=...`, etc.).
+
+### Verified Upstream Tarballs & Fallback Mirror
+
+Always prefer the official upstream URLs first. If an upstream archive URL is ever offline, unmodified copies are mirrored under the [`deps-mirror` GitHub Release](https://github.com/5erendipity/BlockChainCoinX/releases/tag/deps-mirror) and verified bit-for-bit against these exact official upstream SHA-256 checksums:
+
+| Tarball | Official Upstream URL | Verified Upstream SHA-256 |
+| :--- | :--- | :--- |
+| `openssl-1.0.2u.tar.gz` | `https://www.openssl.org/source/old/1.0.2/openssl-1.0.2u.tar.gz` | `ecd0c6ffb493dd06707d38b14bb4d8c2288bb7033735606569d8f90f89669d16` |
+| `db-4.8.30.NC.tar.gz` | `https://download.oracle.com/berkeley-db/db-4.8.30.NC.tar.gz` | `12edc0df75bf9abd7f82f821795bcee50f42cb2e5f76a6a281b85732798364ef` |
+| `boost_1_65_1.tar.bz2` | `https://archives.boost.io/release/1.65.1/source/boost_1_65_1.tar.bz2` | `9807a5d16566c57fd74fb522764e0b134a8bbe6b6e8967b83afefd30dcd3be81` |
 
 ---
 
@@ -30,10 +40,21 @@ Install base build tools:
 ```bash
 sudo apt-get update
 sudo apt-get install -y build-essential git pkg-config autoconf libtool \
-  zlib1g-dev libminiupnpc-dev wget curl
+  zlib1g-dev libminiupnpc-dev wget curl bzip2
 ```
 
-### Build Isolated Dependencies (One-Time Setup)
+### Option 1 (Recommended) — Automated Verified Dependency Installer
+
+Run `contrib/install-deps.sh` from the repository root to download from official upstream (with automatic fallback to `deps-mirror`), verify all three SHA-256 checksums, apply the GCC 8+ BDB `atomic.h` fix, and build into isolated `/usr/local/*` prefixes:
+
+```bash
+chmod +x contrib/install-deps.sh
+./contrib/install-deps.sh --jobs 2
+```
+
+*(Pass `--download-only` to download and SHA-256 verify the tarballs into `~/src-deps` without compiling.)*
+
+### Option 2 — Manual Isolated Dependency Setup
 
 #### A. OpenSSL 1.0.2u → `/usr/local/openssl-1.0.2`
 
@@ -234,6 +255,25 @@ make -f Makefile.Release -j$(nproc)
 x86_64-w64-mingw32.static-strip release/blockchaincoinx-qt.exe
 ```
 
+### C. Build Windows 64-Bit `PhoeniX` Single-EXE Wallet (`blockchaincoinx.exe`, `PhoeniX` Branch)
+
+Switch to the `PhoeniX` branch (which embeds `phoenix/web-ui/` and `splash3.png` into `src/phoenix_assets.h`), ensure Windows `src/leveldb/` is built as in step A above, then compile:
+
+```bash
+export PATH="$HOME/mxe/usr/bin:$PATH"
+cd ~/BlockChainCoinX
+git checkout PhoeniX
+cd src
+rm -rf obj/* blockchaincoinx.exe && mkdir -p obj/zerocoin
+make -f makefile.mingw \
+  CXX=x86_64-w64-mingw32.static-g++ \
+  OPENSSL10_PREFIX="$HOME/openssl10" \
+  MXE_PREFIX="$HOME/mxe/usr/x86_64-w64-mingw32.static" \
+  DEBUGFLAGS="-DMINIUPNP_STATICLIB" \
+  -j2 blockchaincoinx.exe
+x86_64-w64-mingw32.static-strip blockchaincoinx.exe
+```
+
 Verify that the Windows binaries depend strictly on standard Windows OS DLLs:
 
 ```bash
@@ -247,9 +287,10 @@ x86_64-w64-mingw32.static-objdump -p src/blockchaincoinxd.exe | grep "DLL Name:"
 
 - **Switching between Linux and Windows builds in one tree:** Always rebuild `src/leveldb/` (`make clean`) and wipe `src/obj/*` + `build/` before switching targets, or you will hit ELF/COFF object format errors.
 - **Data Directories:**
-  - Linux: `~/.blockchaincoinx/`
-  - Windows: `%APPDATA%\blockchaincoinx\`
+  - Linux Core: `~/.blockchaincoinx/`
+  - Windows Core: `%APPDATA%\blockchaincoinx\`
+  - Windows `PhoeniX` Portable: `./xccx-phoenix/` beside `blockchaincoinx.exe` (fallback `%LOCALAPPDATA%\xccx-phoenix\`)
 - **Network Ports:** Default mainnet P2P port is **`33090`** and JSON-RPC port is **`33100`**. Always keep RPC bound to `127.0.0.1` on public servers.
 - **Graceful Shutdown Only:** Never use `kill -9` on a running daemon — use `./blockchaincoinxd stop` or `systemctl stop` so LevelDB and `wallet.dat` flush cleanly.
-- **Optional Fast Sync (`bootstrap.dat`):** Place a downloaded `bootstrap.dat` (from [GitHub Releases](https://github.com/5erendipity/BlockChainCoinX/releases)) into your data directory before starting the wallet; the client imports blocks automatically and renames it to `bootstrap.dat.old` when finished.
+- **Optional Fast Sync:** Download a verified full Core archive (`xccx-core-latest.tar.gz` containing `blk*.dat` + `txleveldb/`, or `bootstrap.dat` from [GitHub Releases](https://github.com/5erendipity/BlockChainCoinX/releases)) to avoid syncing from block 0. Always back up `wallet.dat` before replacing chain data.
 - **LevelDB Compatibility:** Never inspect or modify `txleveldb/` with external system LevelDB tools (`plyvel` / newer `libleveldb`), as format mismatches will force a chain wipe on next startup.
